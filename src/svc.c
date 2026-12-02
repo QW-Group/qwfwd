@@ -3,6 +3,7 @@
 */
 
 #include "qwfwd.h"
+#include <stdint.h>
 
 /*
 =================
@@ -93,7 +94,7 @@ static void SVC_GetChallenge ( protocol_t proto )
 	{
 		// overwrite the oldest
 		i = oldest;
-		challenges[i].challenge = (rand() << 16) ^ rand();
+		challenges[i].challenge = (int32_t)(((uint32_t)rand() << 16) ^ (uint32_t)rand());
 		challenges[i].adr		= net_from;
 		challenges[i].time		= time(NULL);
 	}
