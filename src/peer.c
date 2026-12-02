@@ -216,10 +216,12 @@ Returns true if the packet was STUN and must not be parsed as game traffic.
 static qbool FWD_StunBindingPacket(void)
 {
 	static const byte magic_cookie[4] = { 0x21, 0x12, 0xA4, 0x42 };
-	byte *data = net_message.data;
-	byte *port = (byte *) &net_from.v4.sin_port; // already network byte order
-	byte *ip = (byte *) &net_from.v4.sin_addr.s_addr; // already network byte order
-	byte response[STUN_HEADER_SIZE + 12];
+	const byte *data = net_message.data;
+	const qbool ipv6 = net_from.sa.sa_family == AF_INET6;
+	const byte *port = (const byte *)(ipv6 ? &net_from.v6.sin6_port : &net_from.v4.sin_port);
+	const byte *address = ipv6 ? net_from.v6.sin6_addr.s6_addr : (const byte *)&net_from.v4.sin_addr.s_addr;
+	const int address_size = ipv6 ? 16 : 4;
+	byte response[STUN_HEADER_SIZE + 8 + 16];
 	int len = net_message.cursize;
 	int pos, attr_len, i;
 
@@ -228,7 +230,8 @@ static qbool FWD_StunBindingPacket(void)
 	}
 
 	// only a Binding request whose length field matches the datagram
-	if (net_from.sa.sa_family != AF_INET || data[0] != 0x00 || data[1] != 0x01 || ((data[2] << 8) | data[3]) != len - STUN_HEADER_SIZE) {
+	if ((!ipv6 && net_from.sa.sa_family != AF_INET) || data[0] != 0x00 || data[1] != 0x01 ||
+	    ((data[2] << 8) | data[3]) != len - STUN_HEADER_SIZE) {
 		return true;
 	}
 
@@ -250,20 +253,21 @@ static qbool FWD_StunBindingPacket(void)
 	response[0] = 0x01; // Binding success response
 	response[1] = 0x01;
 	response[2] = 0;
-	response[3] = 12;
+	response[3] = (byte)(8 + address_size);
 	response[20] = 0x00; // XOR-MAPPED-ADDRESS
 	response[21] = 0x20;
 	response[22] = 0;
-	response[23] = 8;
+	response[23] = (byte)(4 + address_size);
 	response[24] = 0;
-	response[25] = 0x01; // IPv4
+	response[25] = ipv6 ? 0x02 : 0x01;
 	response[26] = port[0] ^ magic_cookie[0];
 	response[27] = port[1] ^ magic_cookie[1];
-	for (i = 0; i < 4; i++) {
-		response[28 + i] = ip[i] ^ magic_cookie[i];
+	// The address mask uses the cookie and, for IPv6, the transaction ID.
+	for (i = 0; i < address_size; i++) {
+		response[28 + i] = address[i] ^ data[4 + i];
 	}
 
-	NET_SendPacket(net_from_socket, sizeof(response), response, &net_from);
+	NET_SendPacket(net_from_socket, STUN_HEADER_SIZE + 8 + address_size, response, &net_from);
 	return true;
 }
 
