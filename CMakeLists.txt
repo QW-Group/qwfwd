@@ -18,6 +18,7 @@ FetchContent_Declare(cares
     URL_HASH SHA256=9364b70a12eb59a06830fb488d9357f90100dff0d98b23ea3593a183d43e6f2f
 )
 FetchContent_MakeAvailable(cares)
+include(cmake/cares-ipv4-first.cmake)
 configure_file("${cares_SOURCE_DIR}/LICENSE.md" "${CMAKE_CURRENT_BINARY_DIR}/c-ares-LICENSE.md" COPYONLY)
 
 ######################################################################################################

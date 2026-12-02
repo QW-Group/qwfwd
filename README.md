@@ -33,10 +33,10 @@ listener. The existing `net_ip` and positional bind address still configure
 IPv4.
 
 A client can forward to a game server of either address family. Use
-`[2001:db8::1]:27500` in `prx` for an IPv6 literal with a port. A hostname
-with both A and AAAA records keeps the IPv4 preference and a hostname with
-only AAAA records uses IPv6. The destination family is independent of the
-listener settings.
+`[2001:db8::1]:27500` in `prx` for an IPv6 literal with a port. For
+hostnames, the resolver honors the hosts file and DNS search order. For
+each DNS name it tries A first and queries AAAA only if it gets no IPv4
+address. The destination family is independent of the listener settings.
 
 `whitelistadd`, `whitelistremove`, `addip`, and `removeip` accept IPv6
 literals. An IPv6 ban matches a single address. Existing IPv4 wildcard bans
