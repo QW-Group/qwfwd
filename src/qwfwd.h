@@ -26,6 +26,7 @@
 #ifdef _WIN32
 
 #include <winsock2.h>
+#include <ws2tcpip.h>
 #include <conio.h>
 
 	#if defined(_DEBUG) && defined(_MSC_VER)
@@ -142,6 +143,15 @@ typedef enum
 } peer_state_t;
 
 
+typedef union
+{
+	struct sockaddr sa;
+	struct sockaddr_in v4;
+	struct sockaddr_in6 v6;
+} net_addr_t;
+
+#define NET_ADDRSTRLEN 80
+
 typedef struct peer
 {
 	time_t last;					// socket timeout helper
@@ -155,8 +165,9 @@ typedef struct peer
 	int bottom;
 	int userid;						// unique per proxy userid
 	int qport;						// qport
-	struct sockaddr_in from;		// client addr
-	struct sockaddr_in to;			// remote addr
+	net_addr_t from;				// client addr
+	net_addr_t to;					// remote addr
+	int client_socket;				// listener used to reach the client
 	int s;							// socket, used for connection to remote host
 	peer_state_t ps;				// peer state
 	qbool connect_pending;			// pause the old route while resolving the new one
@@ -265,8 +276,8 @@ qbool			FS_SafePath(const char *in);
 
 extern	peer_t		*peers;
 
-peer_t		*FWD_peer_by_addr(struct sockaddr_in *from);
-peer_t		*FWD_peer_new(struct sockaddr_in *to, struct sockaddr_in *from, const char *userinfo, int qport, protocol_t proto);
+peer_t		*FWD_peer_by_addr(const net_addr_t *from);
+peer_t		*FWD_peer_new(const net_addr_t *to, const net_addr_t *from, int client_socket, const char *userinfo, int qport, protocol_t proto);
 void		FWD_update_peers(void);
 
 int			FWD_peers_count(void);
@@ -384,25 +395,30 @@ double			Sys_DoubleTime (void);
 extern	cvar_t			*net_ip, *net_port;
 
 extern	int			net_socket;
-extern	struct sockaddr_in	net_from;
+extern	int			net_socket6;
+extern	net_addr_t	net_from;
 extern	int			net_from_socket;
 extern	sizebuf_t		net_message;
 
 int				NET_GetPacket(int s, sizebuf_t *msg);
-void				NET_SendPacket(int s, int length, const void *data, struct sockaddr_in *to);
-int				NET_UDP_OpenSocket(const char *ip, int port, qbool do_bind);
+void				NET_SendPacket(int s, int length, const void *data, const net_addr_t *to);
+int				NET_UDP_OpenSocket(int family, const net_addr_t *local);
 qbool				NET_ParseIPv4(const char *host, struct in_addr *address);
+qbool				NET_ParseNumericAddress(const char *host, net_addr_t *address);
+void				NET_CopyAddress(net_addr_t *address, const struct sockaddr *source, size_t length);
+unsigned short		NET_GetPort(const net_addr_t *address);
+void				NET_SetPort(net_addr_t *address, unsigned short port);
 
-char				*NET_BaseAdrToString (struct sockaddr_in *a, char *buf, size_t bufsize);
-char				*NET_AdrToString (struct sockaddr_in *a, char *buf, size_t bufsize);
+char				*NET_BaseAdrToString (const net_addr_t *a, char *buf, size_t bufsize);
+char				*NET_AdrToString (const net_addr_t *a, char *buf, size_t bufsize);
 
 // return true if adresses equal
-qbool				NET_CompareAddress(struct sockaddr_in *a, struct sockaddr_in *b);
+qbool				NET_CompareAddress(const net_addr_t *a, const net_addr_t *b);
 // return true if adresses equal (does not compare ports)
-qbool				NET_CompareBaseAddress(struct sockaddr_in *a, struct sockaddr_in *b);
+qbool				NET_CompareBaseAddress(const net_addr_t *a, const net_addr_t *b);
 
-void				Netchan_OutOfBand(int s, struct sockaddr_in *adr, int length, byte *data);
-void				Netchan_OutOfBandPrint(int s, struct sockaddr_in *adr, const char *format, ...);
+void				Netchan_OutOfBand(int s, const net_addr_t *adr, int length, byte *data);
+void				Netchan_OutOfBandPrint(int s, const net_addr_t *adr, const char *format, ...);
 
 void				NET_Init(void);
 
@@ -412,13 +428,13 @@ void				NET_Init(void);
 
 #define MAX_PRX_DNS_REQUESTS 64
 
-typedef void (*net_dns_callback_t)(const struct in_addr *address, void *arg);
+typedef void (*net_dns_callback_t)(const net_addr_t *address, void *arg);
 
 void				NET_DNS_Init(void);
 void				NET_DNS_Shutdown(void);
 void				NET_DNS_Frame(void);
 // Replies are delivered on the main thread. A NULL address indicates failure.
-qbool				NET_DNS_Resolve(const char *host, net_dns_callback_t callback, void *arg);
+qbool				NET_DNS_Resolve(const char *host, int family, net_dns_callback_t callback, void *arg);
 
 //
 // svc.c
@@ -483,12 +499,12 @@ void				Ban_Init(void);
 // Periodically check is it time to remove some bans.
 void				SV_CleanBansIPList(void);
 // Return true if add is banned.
-qbool				SV_IsBanned (struct sockaddr_in *addr);
+qbool				SV_IsBanned (const net_addr_t *addr);
 
 // Whitelist system.
 void Whitelist_Init(void);
 void Cmd_WhitelistPurge_f (void);
-qbool SV_IsWhitelisted(struct sockaddr_in *addr);
+qbool SV_IsWhitelisted(const net_addr_t *addr);
 
 #ifdef __cplusplus
 }

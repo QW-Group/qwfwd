@@ -41,7 +41,7 @@ typedef struct master
 	master_state_t			state;		// master state
 	time_t					next_query;	// next time when query master server
 	time_t					next_heartbeat;
-	struct sockaddr_in		addr;		// master addr
+	net_addr_t		addr;		// master addr
 } master_t;
 
 // all masters in one struct
@@ -57,7 +57,7 @@ typedef struct masters
 // single server struct
 typedef struct server
 {
-	struct sockaddr_in		addr;			// addr
+	net_addr_t		addr;			// addr
 
 	qbool					reply;			// true if we get reply after ping packet was sent,
 											// reset to false each time we sent packet
@@ -83,7 +83,7 @@ typedef struct
 	int outstanding; // Includes requests from earlier configurations.
 } qry_lookup_t;
 
-typedef qbool (*qry_add_address_t)(const char *name, struct sockaddr_in *addr);
+typedef qbool (*qry_add_address_t)(const char *name, net_addr_t *addr);
 
 typedef struct
 {
@@ -95,7 +95,7 @@ typedef struct
 } qry_request_t;
 
 static qry_lookup_t master_lookup, filter_lookup;
-static struct sockaddr_in server_filters[MAX_SV_FILTERS];
+static net_addr_t server_filters[MAX_SV_FILTERS];
 static qbool filters_reloading;
 
 static void QRY_ResetLookup(qry_lookup_t *list)
@@ -105,7 +105,7 @@ static void QRY_ResetLookup(qry_lookup_t *list)
 	list->count = list->pending = 0;
 }
 
-static void QRY_LookupReply(const struct in_addr *address, void *arg)
+static void QRY_LookupReply(const net_addr_t *address, void *arg)
 {
 	qry_request_t *request = arg;
 	qry_lookup_t *list = request->list;
@@ -119,10 +119,8 @@ static void QRY_LookupReply(const struct in_addr *address, void *arg)
 		list->pending--;
 		if (address)
 		{
-			struct sockaddr_in addr = {0};
-			addr.sin_family = AF_INET;
-			addr.sin_addr = *address;
-			addr.sin_port = request->port;
+			net_addr_t addr = *address;
+			addr.v4.sin_port = request->port;
 			if (request->add(request->name, &addr))
 				list->count++;
 		}
@@ -139,7 +137,7 @@ static void QRY_LookupNames(qry_lookup_t *list, int limit, int default_port, qry
 {
 	while (list->next && list->count + list->pending < limit)
 	{
-		struct sockaddr_in addr = {0};
+		net_addr_t addr = {0};
 		qry_request_t *request;
 		char host[1024], *colon;
 		char *next = COM_Parse(list->next);
@@ -159,14 +157,14 @@ static void QRY_LookupNames(qry_lookup_t *list, int limit, int default_port, qry
 			if (default_port)
 				port = atoi(colon + 1);
 		}
-		addr.sin_family = AF_INET;
-		addr.sin_port = htons((unsigned short)((port > 0 && port < 65535) ? port : default_port));
+		addr.v4.sin_family = AF_INET;
+		addr.v4.sin_port = htons((unsigned short)((port > 0 && port < 65535) ? port : default_port));
 
 		if (!host[0])
 		{
 			Sys_Printf("%s: empty hostname in %s\n", list->source->name, com_token);
 		}
-		else if (NET_ParseIPv4(host, &addr.sin_addr))
+		else if (NET_ParseIPv4(host, &addr.v4.sin_addr))
 		{
 			if (add(com_token, &addr))
 				list->count++;
@@ -180,9 +178,9 @@ static void QRY_LookupNames(qry_lookup_t *list, int limit, int default_port, qry
 			request->list = list;
 			request->generation = list->generation;
 			request->add = add;
-			request->port = addr.sin_port;
+			request->port = addr.v4.sin_port;
 			strcpy(request->name, com_token);
-			if (!NET_DNS_Resolve(host, QRY_LookupReply, request))
+			if (!NET_DNS_Resolve(host, AF_INET, QRY_LookupReply, request))
 			{
 				Sys_free(request);
 				return; // The shared resolver is full. Retry this name on the next frame.
@@ -201,7 +199,7 @@ static void QRY_LookupNames(qry_lookup_t *list, int limit, int default_port, qry
 	}
 }
 
-static master_t	*QRY_Master_ByAddr(struct sockaddr_in *addr)
+static master_t	*QRY_Master_ByAddr(net_addr_t *addr)
 {
 	int						i;
 	master_t				*m;
@@ -218,7 +216,7 @@ static master_t	*QRY_Master_ByAddr(struct sockaddr_in *addr)
 	return NULL;
 }
 
-static qbool QRY_AddMaster(const char *master, struct sockaddr_in *addr)
+static qbool QRY_AddMaster(const char *master, net_addr_t *addr)
 {
 	int i;
 	master_t *m;
@@ -350,7 +348,7 @@ qbool QRY_IsMasterReply(void)
 	return true;
 }
 
-static void QRY_SV_Add(struct sockaddr_in *addr);
+static void QRY_SV_Add(net_addr_t *addr);
 
 void SVC_QRY_ParseMasterReply(void)
 {
@@ -366,7 +364,7 @@ void SVC_QRY_ParseMasterReply(void)
 		return;
 	}
 
-	Sys_DPrintf ("master server reply from %s:%d\n", inet_ntoa(net_from.sin_addr), (int)ntohs(net_from.sin_port));
+	Sys_DPrintf ("master server reply from %s:%d\n", inet_ntoa(net_from.v4.sin_addr), (int)ntohs(net_from.v4.sin_port));
 
 	// is it reply from registered master server or someone trying to do some evil things?
 	for (i = 0, m = masters.master; i < MAX_MASTERS; i++, m++)
@@ -392,10 +390,10 @@ void SVC_QRY_ParseMasterReply(void)
 
 	for (c = 0, i = 6; i + 5 < ret; i += 6, c++)
 	{
-		struct sockaddr_in addr = {0};
-		addr.sin_family = AF_INET;
-		memcpy(&addr.sin_addr, answer + i, sizeof(addr.sin_addr));
-		memcpy(&addr.sin_port, answer + i + 4, sizeof(addr.sin_port));
+		net_addr_t addr = {0};
+		addr.v4.sin_family = AF_INET;
+		memcpy(&addr.v4.sin_addr, answer + i, sizeof(addr.v4.sin_addr));
+		memcpy(&addr.v4.sin_port, answer + i + 4, sizeof(addr.v4.sin_port));
 
 		if (developer->integer > 1)
 		{
@@ -409,7 +407,7 @@ void SVC_QRY_ParseMasterReply(void)
 
 //========================================
 
-static qbool QRY_FL_Filtered(struct sockaddr_in *addr); // forward reference
+static qbool QRY_FL_Filtered(net_addr_t *addr); // forward reference
 
 static int QRY_SV_Count(void)
 {
@@ -431,7 +429,7 @@ static server_t	*QRY_SV_ByIndex(int idx)
 	return NULL;
 }
 
-static server_t *QRY_SV_ByAddr(struct sockaddr_in *addr)
+static server_t *QRY_SV_ByAddr(net_addr_t *addr)
 {
 	server_t	*sv;
 
@@ -442,7 +440,7 @@ static server_t *QRY_SV_ByAddr(struct sockaddr_in *addr)
 	return NULL;
 }
 
-static void QRY_SV_Add(struct sockaddr_in *addr)
+static void QRY_SV_Add(net_addr_t *addr)
 {
 	server_t			*sv;
 
@@ -538,7 +536,7 @@ static void QRY_SV_PingServers(void)
 	// check for dead server
 	if (!sv->reply && sv->ping_sent_at - sv->ping_reply_at > QW_SERVER_DEAD_TIME)
 	{
-		Sys_DPrintf("dead -> %s:%d\n", inet_ntoa(sv->addr.sin_addr), (int)ntohs(sv->addr.sin_port));
+		Sys_DPrintf("dead -> %s:%d\n", inet_ntoa(sv->addr.v4.sin_addr), (int)ntohs(sv->addr.v4.sin_port));
 
 		QRY_SV_free(sv, true); // remove damn server, however master server may add it back...
 		idx--; // step back index
@@ -552,7 +550,7 @@ static void QRY_SV_PingServers(void)
 	sv->reply = false; // reset reply flag
 
 	NET_SendPacket(net_socket, sizeof(QW_SERVER_PING_QUERY)-1, QW_SERVER_PING_QUERY, &sv->addr);
-//	Sys_Printf("ping(%3d) -> %s:%d\n", idx, inet_ntoa(sv->addr.sin_addr), (int)ntohs(sv->addr.sin_port));
+//	Sys_Printf("ping(%3d) -> %s:%d\n", idx, inet_ntoa(sv->addr.v4.sin_addr), (int)ntohs(sv->addr.v4.sin_port));
 }
 
 void QRY_SV_PingReply(void)
@@ -577,11 +575,11 @@ void QRY_SV_PingReply(void)
 		sv->ping_reply_at = current;
 		sv->reply = true;
 
-//		Sys_Printf("ping <- %s:%d, %d\n", inet_ntoa(net_from.sin_addr), (int)ntohs(net_from.sin_port), sv->ping);
+//		Sys_Printf("ping <- %s:%d, %d\n", inet_ntoa(net_from.v4.sin_addr), (int)ntohs(net_from.v4.sin_port), sv->ping);
 	}
 	else
 	{
-//		Sys_Printf("ping <- %s:%d, not registered server\n", inet_ntoa(net_from.sin_addr), (int)ntohs(net_from.sin_port));
+//		Sys_Printf("ping <- %s:%d, not registered server\n", inet_ntoa(net_from.v4.sin_addr), (int)ntohs(net_from.v4.sin_port));
 	}
 }
 
@@ -602,8 +600,8 @@ void SVC_QRY_PingStatus(void)
 	{
 		for (sv = servers; sv; sv = sv->next)
 		{
-			MSG_WriteLong(&buf, *(int *)&sv->addr.sin_addr);
-			MSG_WriteShort(&buf, (short)ntohs(sv->addr.sin_port));
+			MSG_WriteLong(&buf, *(int *)&sv->addr.v4.sin_addr);
+			MSG_WriteShort(&buf, (short)ntohs(sv->addr.v4.sin_port));
 			MSG_WriteShort(&buf, (short)sv->ping);
 		}
 	}
@@ -622,7 +620,7 @@ void SVC_QRY_PingStatus(void)
 // server filters.
 // _FL_ stands for filter.
 
-static qbool QRY_FL_Filtered(struct sockaddr_in *addr)
+static qbool QRY_FL_Filtered(net_addr_t *addr)
 {
 	int i;
 
@@ -633,7 +631,7 @@ static qbool QRY_FL_Filtered(struct sockaddr_in *addr)
 	return false;
 }
 
-static void QRY_FL_RemoveServers(struct sockaddr_in *addr)
+static void QRY_FL_RemoveServers(net_addr_t *addr)
 {
 	server_t *sv, *next;
 
@@ -649,7 +647,7 @@ static void QRY_FL_RemoveServers(struct sockaddr_in *addr)
 	}
 }
 
-static qbool QRY_FL_AddFilter(const char *filter, struct sockaddr_in *addr)
+static qbool QRY_FL_AddFilter(const char *filter, net_addr_t *addr)
 {
 	if (QRY_FL_Filtered(addr))
 	{

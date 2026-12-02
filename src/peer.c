@@ -7,7 +7,7 @@
 peer_t *peers = NULL;
 static int userid = 0;
 
-peer_t	*FWD_peer_by_addr(struct sockaddr_in *from)
+peer_t	*FWD_peer_by_addr(const net_addr_t *from)
 {
 	peer_t *p;
 
@@ -31,11 +31,13 @@ static int parse_color(const char *userinfo, const char *key)
 	return (color < 0) ? 0 : ((color > 16) ? 16 : color);
 }
 
-peer_t	*FWD_peer_new(struct sockaddr_in *to, struct sockaddr_in *from, const char *userinfo, int qport, protocol_t proto)
+peer_t	*FWD_peer_new(const net_addr_t *to, const net_addr_t *from, int client_socket, const char *userinfo, int qport, protocol_t proto)
 {
 	peer_t *p;
 	int s = INVALID_SOCKET;
 	qbool new_peer = false;
+	qbool family_changed;
+	int family = to->sa.sa_family;
 
 	if (!SV_IsWhitelisted(to))
 		return NULL;
@@ -45,7 +47,8 @@ peer_t	*FWD_peer_new(struct sockaddr_in *to, struct sockaddr_in *from, const cha
 		return NULL;
 
 	// we probably already have such peer, reuse it then
-	p = FWD_peer_by_addr( from );
+	p = FWD_peer_by_addr(from);
+	family_changed = p && p->to.sa.sa_family != family;
 
 	// next check for NEW peer only
 	if ( !p )
@@ -56,15 +59,18 @@ peer_t	*FWD_peer_new(struct sockaddr_in *to, struct sockaddr_in *from, const cha
 			return NULL; // we already full!
 
 		// NOTE: socket allocated here! Do not forget free it!!!
-		if ((s = NET_UDP_OpenSocket(NULL, 0, false)) == INVALID_SOCKET)
+		if ((s = NET_UDP_OpenSocket(family, NULL)) == INVALID_SOCKET)
 			return NULL; // out of sockets?
 
 		p = Sys_malloc(sizeof(*p)); // alloc peer if needed
 	}
-	else if (p->proto == pr_q3 && proto == pr_q3 && p->ps == ps_challenge && p->qport != qport)
+	else if (family_changed || (p->proto == pr_q3 && proto == pr_q3 && p->ps == ps_challenge && p->qport != qport))
 	{
-		// A Q3 connectResponse has no qport. Give the new handshake its own UDP port.
-		if ((s = NET_UDP_OpenSocket(NULL, 0, true)) == INVALID_SOCKET)
+		net_addr_t local = {0};
+
+		// A family change requires a new socket. A new Q3 handshake needs its own port.
+		local.sa.sa_family = family;
+		if ((s = NET_UDP_OpenSocket(family, &local)) == INVALID_SOCKET)
 			return NULL;
 		closesocket(p->s);
 		p->connect = 0;
@@ -74,7 +80,8 @@ peer_t	*FWD_peer_new(struct sockaddr_in *to, struct sockaddr_in *from, const cha
 		p->s = s;
 	p->from		= *from;
 	p->to		= *to;
-	p->ps		= ( !new_peer && proto == pr_q3 ) ? p->ps : ps_challenge; // do not reset state for q3 in case of peer reusing
+	p->client_socket = client_socket;
+	p->ps		= (!new_peer && !family_changed && proto == pr_q3) ? p->ps : ps_challenge; // do not reset state for q3 in case of peer reusing
 	p->qport	= qport;
 	p->proto	= proto;
 	strlcpy(p->userinfo, userinfo, sizeof(p->userinfo));
@@ -163,7 +170,8 @@ static void FWD_check_timeout(void)
 
 		if (cur_time - p->last >= 15)
 		{
-			Sys_DPrintf("peer %s:%d timed out\n", inet_ntoa(p->from.sin_addr), (int)ntohs(p->from.sin_port));
+			char address[NET_ADDRSTRLEN];
+			Sys_DPrintf("peer %s timed out\n", NET_AdrToString(&p->from, address, sizeof(address)));
 			p->ps = ps_drop;
 		}
 		else if (!p->connect_pending && p->ps == ps_challenge && cur_time - p->connect > 2)
@@ -185,7 +193,8 @@ static void FWD_check_drop(void)
 		if (p->ps != ps_drop)
 			continue;
 
-		Sys_DPrintf("peer %s:%d dropped\n", inet_ntoa(p->from.sin_addr), (int)ntohs(p->from.sin_port));
+		char address[NET_ADDRSTRLEN];
+		Sys_DPrintf("peer %s dropped\n", NET_AdrToString(&p->from, address, sizeof(address)));
 		FWD_peer_free(p, true); // NOTE: 'p' is not valid after this function, so we remember 'next' before this function
 	}
 }
@@ -208,8 +217,8 @@ static qbool FWD_StunBindingPacket(void)
 {
 	static const byte magic_cookie[4] = { 0x21, 0x12, 0xA4, 0x42 };
 	byte *data = net_message.data;
-	byte *port = (byte *) &net_from.sin_port; // already network byte order
-	byte *ip = (byte *) &net_from.sin_addr.s_addr; // already network byte order
+	byte *port = (byte *) &net_from.v4.sin_port; // already network byte order
+	byte *ip = (byte *) &net_from.v4.sin_addr.s_addr; // already network byte order
 	byte response[STUN_HEADER_SIZE + 12];
 	int len = net_message.cursize;
 	int pos, attr_len, i;
@@ -219,7 +228,7 @@ static qbool FWD_StunBindingPacket(void)
 	}
 
 	// only a Binding request whose length field matches the datagram
-	if (data[0] != 0x00 || data[1] != 0x01 || ((data[2] << 8) | data[3]) != len - STUN_HEADER_SIZE) {
+	if (net_from.sa.sa_family != AF_INET || data[0] != 0x00 || data[1] != 0x01 || ((data[2] << 8) | data[3]) != len - STUN_HEADER_SIZE) {
 		return true;
 	}
 
@@ -258,6 +267,83 @@ static qbool FWD_StunBindingPacket(void)
 	return true;
 }
 
+static void FWD_ReadClients(int listener)
+{
+	peer_t *p;
+	qbool connectionless;
+	int cnt;
+
+	// read it
+	for(;;)
+	{
+		if (!NET_GetPacket(listener, &net_message))
+			break;
+
+		// check for bans.
+		if (SV_IsBanned(&net_from))
+			continue;
+
+		if (net_from.sa.sa_family == AF_INET && net_message.cursize == 1 && net_message.data[0] == A2A_ACK)
+		{
+			QRY_SV_PingReply();
+
+			continue;
+		}
+
+		// answer STUN Binding requests (browser RTT probes) without forwarding them
+		if (FWD_StunBindingPacket())
+			continue;
+
+		MSG_BeginReading();
+		connectionless = (MSG_ReadLong() == -1);
+
+		if (connectionless)
+		{
+			if (MSG_BadRead())
+				continue;
+
+			if (!SV_ConnectionlessPacket())
+				continue; // seems we do not need forward it
+		}
+
+		// search in peers
+		for (p = peers; p; p = p->next)
+		{
+			// we have this peer already, so forward/send packet to remote server
+			if (NET_CompareAddress(&p->from, &net_from))
+				break;
+		}
+
+		if (!p)
+			continue;
+
+		// forward data to the server/proxy
+		if (p->ps >= ps_connected)
+		{
+			cnt = p->connect_pending ? 0 : 1;
+
+			// A QW client packet starts with two sequence numbers and a little-endian qport.
+			if (p->proto == pr_qw && !connectionless && net_message.cursize > 10 &&
+				net_message.data[10] == clc_stringcmd && !strcmp((char *)net_message.data + 11, "drop"))
+			{
+				unsigned short qport = net_message.data[8] | (net_message.data[9] << 8);
+				if (qport != (unsigned short)p->qport)
+					continue;
+
+				p->ps = ps_drop;
+				SVC_CancelConnectForRoute(p);
+				cnt = 3; // Repeat the drop in case of packet loss.
+			}
+
+			for ( ; cnt > 0; cnt--)
+				NET_SendPacket(p->s, net_message.cursize, net_message.data, &p->to);
+		}
+
+		// Keep the old connection alive while a new destination resolves.
+		time(&p->last);
+	}
+}
+
 static void FWD_network_update(void)
 {
 	fd_set rfds;
@@ -271,6 +357,12 @@ static void FWD_network_update(void)
 	// select on main server socket
 	FD_SET(net_socket, &rfds);
 	i1 = net_socket + 1;
+	if (net_socket6 != INVALID_SOCKET)
+	{
+		FD_SET(net_socket6, &rfds);
+		if (net_socket6 >= i1)
+			i1 = net_socket6 + 1;
+	}
 
 	for (p = peers; p; p = p->next)
 	{
@@ -316,82 +408,10 @@ retry:
 	if (retval <= 0)
 		return;
 
-	// if we have input packet on main server/proxy socket, then read it
-	if(FD_ISSET(net_socket, &rfds))
-	{
-		qbool connectionless;
-		int cnt;
-
-		// read it
-		for(;;)
-		{
-			if (!NET_GetPacket(net_socket, &net_message))
-				break;
-
-			// check for bans.
-			if (SV_IsBanned(&net_from))
-				continue;
-
-			if (net_message.cursize == 1 && net_message.data[0] == A2A_ACK)
-			{
-				QRY_SV_PingReply();
-
-				continue;
-			}
-
-			// answer STUN Binding requests (browser RTT probes) without forwarding them
-			if (FWD_StunBindingPacket())
-				continue;
-
-			MSG_BeginReading();
-			connectionless = (MSG_ReadLong() == -1);
-
-			if (connectionless)
-			{
-				if (MSG_BadRead())
-					continue;
-
-				if (!SV_ConnectionlessPacket())
-					continue; // seems we do not need forward it
-			}
-
-			// search in peers
-			for (p = peers; p; p = p->next)
-			{
-				// we have this peer already, so forward/send packet to remote server
-				if (NET_CompareAddress(&p->from, &net_from))
-					break;
-			}
-
-			if (!p)
-				continue;
-
-			// forward data to the server/proxy
-			if (p->ps >= ps_connected)
-			{
-				cnt = p->connect_pending ? 0 : 1;
-
-				// A QW client packet starts with two sequence numbers and a little-endian qport.
-				if (p->proto == pr_qw && !connectionless && net_message.cursize > 10 &&
-					net_message.data[10] == clc_stringcmd && !strcmp((char *)net_message.data + 11, "drop"))
-				{
-					unsigned short qport = net_message.data[8] | (net_message.data[9] << 8);
-					if (qport != (unsigned short)p->qport)
-						continue;
-
-					p->ps = ps_drop;
-					SVC_CancelConnectForRoute(p);
-					cnt = 3; // Repeat the drop in case of packet loss.
-				}
-
-				for ( ; cnt > 0; cnt--)
-					NET_SendPacket(p->s, net_message.cursize, net_message.data, &p->to);
-			}
-
-			// Keep the old connection alive while a new destination resolves.
-			time(&p->last);
-		}
-	}
+	if (FD_ISSET(net_socket, &rfds))
+		FWD_ReadClients(net_socket);
+	if (net_socket6 != INVALID_SOCKET && FD_ISSET(net_socket6, &rfds))
+		FWD_ReadClients(net_socket6);
 
 	// now lets check peers sockets, perhaps we have input packets too
 	for (p = peers; p; p = p->next)
@@ -421,12 +441,12 @@ retry:
 					if (!CL_ConnectionlessPacket(p))
 						continue; // seems we do not need forward it
 
-					NET_SendPacket(net_socket, net_message.cursize, net_message.data, &p->from);
+					NET_SendPacket(p->client_socket, net_message.cursize, net_message.data, &p->from);
 					continue;
 				}
 
 				if (!p->connect_pending && p->ps >= ps_connected)
-					NET_SendPacket(net_socket, net_message.cursize, net_message.data, &p->from);
+					NET_SendPacket(p->client_socket, net_message.cursize, net_message.data, &p->from);
 
 // qqshka: commented out
 //				time(&p->last);
@@ -455,21 +475,22 @@ int FWD_peers_count(void)
 static void FWD_Cmd_ClList_f(void)
 {
 	peer_t *p;
-	char ipport1[] = "xxx.xxx.xxx.xxx:xxxxx";
-	char ipport2[] = "xxx.xxx.xxx.xxx:xxxxx";
+	char ipport1[NET_ADDRSTRLEN];
+	char ipport2[NET_ADDRSTRLEN];
+	const int address_width = sizeof("xxx.xxx.xxx.xxx:xxxxx") - 1;
 	int idx;
 	time_t current = time(NULL);
 
 	Sys_Printf("=== client list ===\n");
-	Sys_Printf("##id## %-*s %-*s time name\n", sizeof(ipport1)-1, "address from", sizeof(ipport2)-1, "address to");
+	Sys_Printf("##id## %-*s %-*s time name\n", address_width, "address from", address_width, "address to");
 	Sys_Printf("-----------------------------------------------------------------------\n");
 
 	for (idx = 1, p = peers; p; p = p->next, idx++)
 	{
 		Sys_Printf("%6d %-*s %-*s %4d %s\n",
 			p->userid,
-			sizeof(ipport1)-1, NET_AdrToString(&p->from, ipport1, sizeof(ipport1)),
-			sizeof(ipport2)-1, NET_AdrToString(&p->to,   ipport2, sizeof(ipport2)),
+			address_width, NET_AdrToString(&p->from, ipport1, sizeof(ipport1)),
+			address_width, NET_AdrToString(&p->to,   ipport2, sizeof(ipport2)),
 			(int)(current - p->connect)/60, p->name);
 	}
 
