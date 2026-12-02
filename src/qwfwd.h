@@ -148,11 +148,17 @@ typedef enum
 } peer_state_t;
 
 
-typedef union
+typedef struct
 {
-	struct sockaddr sa;
-	struct sockaddr_in v4;
-	struct sockaddr_in6 v6;
+	union
+	{
+		struct sockaddr sa;
+		struct sockaddr_in v4;
+		struct sockaddr_in6 v6;
+	};
+	// Local reply source from the wildcard IPv6 listener, outside peer identity.
+	struct in6_addr reply_ip6;
+	unsigned int reply_ifindex;
 } net_addr_t;
 
 #define NET_ADDRSTRLEN 80

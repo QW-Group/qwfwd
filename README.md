@@ -26,11 +26,11 @@ name is only resolvable through Avahi, use its IP address or add an entry to
 
 ## IPv6 game forwarding
 
-Use `set net_ip6 "::"` in `qwfwd.cfg` to listen on IPv6 alongside
-IPv4, on the same `net_port`. For a host with multiple IPv6 addresses, set
-`net_ip6` to the address clients will use. An empty value disables the IPv6
-listener. The existing `net_ip` and positional bind address still configure
-IPv4.
+Use `set net_ip6 "::"` in `qwfwd.cfg` to listen on all IPv6 addresses
+alongside IPv4 on the same `net_port`. qwfwd replies from the address the
+client reached. Set `net_ip6` to a specific IPv6 address to bind only that
+address, or leave it empty to disable the IPv6 listener. The existing
+`net_ip` and positional bind address still configure IPv4.
 
 A client can forward to a game server of either address family. Use
 `[2001:db8::1]:27500` in `prx` for an IPv6 literal with a port. For

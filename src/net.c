@@ -1,6 +1,20 @@
 // net.c
 
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE // struct in6_pktinfo
+#endif
+#if defined(__APPLE__) && !defined(__APPLE_USE_RFC_3542)
+#define __APPLE_USE_RFC_3542 // IPV6_RECVPKTINFO
+#endif
+
 #include "qwfwd.h"
+
+#ifdef _WIN32
+#include <mswsock.h>
+static LPFN_WSARECVMSG net_wsarecvmsg;
+#endif
+
+static qbool net_ipv6_pktinfo;
 
 cvar_t				*net_ip;
 cvar_t				*net_port;
@@ -14,10 +28,102 @@ static byte			net_message_buffer[MSG_BUF_SIZE];
 
 //=============================================================================
 
+#ifdef _WIN32
+typedef WSACMSGHDR net_cmsghdr_t;
+#define NET_CMSG_LEN WSA_CMSG_LEN
+#define NET_CMSG_SPACE WSA_CMSG_SPACE
+#define NET_CMSG_FIRSTHDR WSA_CMSG_FIRSTHDR
+#define NET_CMSG_NXTHDR WSA_CMSG_NXTHDR
+#define NET_CMSG_DATA WSA_CMSG_DATA
+#else
+typedef struct cmsghdr net_cmsghdr_t;
+#define NET_CMSG_LEN CMSG_LEN
+#define NET_CMSG_SPACE CMSG_SPACE
+#define NET_CMSG_FIRSTHDR CMSG_FIRSTHDR
+#define NET_CMSG_NXTHDR CMSG_NXTHDR
+#define NET_CMSG_DATA CMSG_DATA
+#endif
+
+typedef union
+{
+	net_cmsghdr_t alignment;
+	byte data[NET_CMSG_SPACE(sizeof(struct in6_pktinfo))];
+} net_pktinfo_control_t;
+
+static qbool NET_EnableIPv6PacketInfo(int s)
+{
+	int enable = 1;
+#ifdef _WIN32
+	GUID recvmsg_id = WSAID_WSARECVMSG;
+	DWORD bytes;
+
+	if (WSAIoctl(s, SIO_GET_EXTENSION_FUNCTION_POINTER, &recvmsg_id, sizeof(recvmsg_id),
+	             &net_wsarecvmsg, sizeof(net_wsarecvmsg), &bytes, NULL, NULL) == SOCKET_ERROR)
+		return false;
+	return setsockopt(s, IPPROTO_IPV6, IPV6_PKTINFO, (const char *)&enable, sizeof(enable)) != SOCKET_ERROR;
+#else
+	return setsockopt(s, IPPROTO_IPV6, IPV6_RECVPKTINFO, &enable, sizeof(enable)) != SOCKET_ERROR;
+#endif
+}
+
+static int NET_RecvIPv6Packet(int s, sizebuf_t *message, struct sockaddr_storage *from,
+                             struct in6_pktinfo *pktinfo)
+{
+	net_pktinfo_control_t control;
+	net_cmsghdr_t *cmsg;
+	int received;
+	int flags;
+#ifdef _WIN32
+	WSABUF payload = { (ULONG)message->maxsize, (char *)message->data };
+	WSAMSG msg = {0};
+	DWORD bytes;
+
+	msg.name = (struct sockaddr *)from;
+	msg.namelen = sizeof(*from);
+	msg.lpBuffers = &payload;
+	msg.dwBufferCount = 1;
+	msg.Control.buf = (char *)control.data;
+	msg.Control.len = sizeof(control.data);
+	if (net_wsarecvmsg(s, &msg, &bytes, NULL, NULL) == SOCKET_ERROR)
+		return SOCKET_ERROR;
+	received = (int)bytes;
+	flags = (int)msg.dwFlags;
+#else
+	struct iovec payload = { message->data, (size_t)message->maxsize };
+	struct msghdr msg = {0};
+
+	msg.msg_name = from;
+	msg.msg_namelen = sizeof(*from);
+	msg.msg_iov = &payload;
+	msg.msg_iovlen = 1;
+	msg.msg_control = control.data;
+	msg.msg_controllen = sizeof(control.data);
+	received = (int)recvmsg(s, &msg, 0);
+	if (received == SOCKET_ERROR)
+		return SOCKET_ERROR;
+	flags = msg.msg_flags;
+#endif
+
+	if (!(flags & MSG_CTRUNC))
+	{
+		for (cmsg = NET_CMSG_FIRSTHDR(&msg); cmsg; cmsg = NET_CMSG_NXTHDR(&msg, cmsg))
+		{
+			if (cmsg->cmsg_level == IPPROTO_IPV6 && cmsg->cmsg_type == IPV6_PKTINFO &&
+			    cmsg->cmsg_len >= NET_CMSG_LEN(sizeof(*pktinfo)))
+			{
+				memcpy(pktinfo, NET_CMSG_DATA(cmsg), sizeof(*pktinfo));
+				break;
+			}
+		}
+	}
+	return received;
+}
+
 int NET_GetPacket(int s, sizebuf_t *msg)
 {
 	int ret;
-	net_addr_t from;
+	struct sockaddr_storage from = {0};
+	struct in6_pktinfo pktinfo = {0};
 	char text[NET_ADDRSTRLEN];
 	socklen_t fromlen = sizeof(from);
 
@@ -25,7 +131,10 @@ int NET_GetPacket(int s, sizebuf_t *msg)
 
 	net_from_socket = s;
 
-	ret = recvfrom(s, (char *)msg->data, msg->maxsize, 0, &from.sa, &fromlen);
+	if (net_ipv6_pktinfo && s == net_socket6)
+		ret = NET_RecvIPv6Packet(s, msg, &from, &pktinfo);
+	else
+		ret = recvfrom(s, (char *)msg->data, msg->maxsize, 0, (struct sockaddr *)&from, &fromlen);
 
 	if (ret == SOCKET_ERROR)
 	{
@@ -44,14 +153,20 @@ int NET_GetPacket(int s, sizebuf_t *msg)
 			return false;
 		}
 
-		Sys_Error ("NET_GetPacket: recvfrom: (%i): %s", qerrno, strerror (qerrno));
+		Sys_Error ("NET_GetPacket: UDP receive failed: (%i): %s", qerrno, strerror (qerrno));
 	}
 
-	NET_CopyAddress(&net_from, &from.sa, fromlen);
+	NET_CopyAddress(&net_from, (const struct sockaddr *)&from, fromlen);
 	if (ret >= msg->maxsize)
 	{
 		Sys_Printf ("NET_GetPacket: Oversize packet from %s\n", NET_BaseAdrToString(&net_from, text, sizeof(text)));
 		return false;
+	}
+
+	if (net_from.sa.sa_family == AF_INET6 && pktinfo.ipi6_ifindex && !IN6_IS_ADDR_MULTICAST(&pktinfo.ipi6_addr))
+	{
+		net_from.reply_ip6 = pktinfo.ipi6_addr;
+		net_from.reply_ifindex = pktinfo.ipi6_ifindex;
 	}
 
 	msg->cursize = ret;
@@ -62,11 +177,64 @@ int NET_GetPacket(int s, sizebuf_t *msg)
 
 //=============================================================================
 
+static int NET_SendIPv6Packet(int s, int length, const void *data, const net_addr_t *to)
+{
+	net_pktinfo_control_t control = {0};
+	net_cmsghdr_t *cmsg;
+	struct in6_pktinfo pktinfo = {0};
+#ifdef _WIN32
+	WSABUF payload = { (ULONG)length, (char *)data };
+	WSAMSG msg = {0};
+	DWORD bytes;
+
+	msg.name = (struct sockaddr *)&to->v6;
+	msg.namelen = sizeof(to->v6);
+	msg.lpBuffers = &payload;
+	msg.dwBufferCount = 1;
+	msg.Control.buf = (char *)control.data;
+	msg.Control.len = sizeof(control.data);
+#else
+	struct iovec payload = { (void *)data, (size_t)length };
+	struct msghdr msg = {0};
+
+	msg.msg_name = (void *)&to->v6;
+	msg.msg_namelen = sizeof(to->v6);
+	msg.msg_iov = &payload;
+	msg.msg_iovlen = 1;
+	msg.msg_control = control.data;
+	msg.msg_controllen = sizeof(control.data);
+#endif
+
+	cmsg = NET_CMSG_FIRSTHDR(&msg);
+	cmsg->cmsg_level = IPPROTO_IPV6;
+	cmsg->cmsg_type = IPV6_PKTINFO;
+	cmsg->cmsg_len = NET_CMSG_LEN(sizeof(pktinfo));
+	pktinfo.ipi6_addr = to->reply_ip6;
+	// Link-local sources require their zone. Use normal routing for other addresses.
+	if (IN6_IS_ADDR_LINKLOCAL(&to->reply_ip6))
+		pktinfo.ipi6_ifindex = to->reply_ifindex;
+	memcpy(NET_CMSG_DATA(cmsg), &pktinfo, sizeof(pktinfo));
+
+#ifdef _WIN32
+	if (WSASendMsg(s, &msg, 0, &bytes, NULL, NULL) == SOCKET_ERROR)
+		return SOCKET_ERROR;
+	return (int)bytes;
+#else
+	return (int)sendmsg(s, &msg, 0);
+#endif
+}
+
 void NET_SendPacket(int s, int length, const void *data, const net_addr_t *to)
 {
 	socklen_t addrlen = to->sa.sa_family == AF_INET6 ? sizeof(to->v6) : sizeof(to->v4);
+	int result;
 
-	if (sendto(s, (const char *) data, length, 0, &to->sa, addrlen) == SOCKET_ERROR)
+	if (s == net_socket6 && to->sa.sa_family == AF_INET6 && to->reply_ifindex)
+		result = NET_SendIPv6Packet(s, length, data, to);
+	else
+		result = sendto(s, (const char *)data, length, 0, &to->sa, addrlen);
+
+	if (result == SOCKET_ERROR)
 	{
 		if (qerrno == EWOULDBLOCK)
 			return;
@@ -74,7 +242,7 @@ void NET_SendPacket(int s, int length, const void *data, const net_addr_t *to)
 		if (qerrno == ECONNREFUSED)
 			return;
 
-		Sys_Printf ("NET_SendPacket: sendto: (%i): %s\n", qerrno, strerror (qerrno));
+		Sys_Printf ("NET_SendPacket: UDP send failed: (%i): %s\n", qerrno, strerror (qerrno));
 	}
 }
 
@@ -330,6 +498,12 @@ void NET_Init (void)
 		net_socket6 = NET_UDP_OpenSocket(AF_INET6, &local);
 		if (net_socket6 == INVALID_SOCKET)
 			Sys_Error("NET_Init: failed to initialize IPv6 socket");
+		if (IN6_IS_ADDR_UNSPECIFIED(&local.v6.sin6_addr))
+		{
+			if (!NET_EnableIPv6PacketInfo(net_socket6))
+				Sys_Error("NET_Init: could not enable IPv6 packet information: %i", qerrno);
+			net_ipv6_pktinfo = true;
+		}
 		Sys_Printf("qwfwd: listening on [%s]:%u\n", net_ip6->string, (unsigned int)listen_port);
 	}
 
