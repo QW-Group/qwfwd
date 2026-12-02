@@ -25,6 +25,11 @@
 
 #ifdef _WIN32
 
+#ifndef FD_SETSIZE
+// Allow at least the default 128 peers and both UDP listeners.
+#define FD_SETSIZE 256
+#endif
+
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <conio.h>
@@ -281,6 +286,7 @@ peer_t		*FWD_peer_new(const net_addr_t *to, const net_addr_t *from, int client_s
 void		FWD_update_peers(void);
 
 int			FWD_peers_count(void);
+qbool			FWD_peers_full(void);
 
 void		FWD_Init(void);
 

@@ -252,7 +252,7 @@ static qbool SVC_ProxyFull(connect_request_t *request)
 {
 	char message[MAX_INFO_STRING + 32];
 
-	if (FWD_peers_count() < maxclients->integer)
+	if (!FWD_peers_full())
 		return false;
 
 	snprintf(message, sizeof(message), "proxy@%s is full\n", hostname->string);

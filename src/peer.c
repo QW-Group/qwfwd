@@ -55,7 +55,7 @@ peer_t	*FWD_peer_new(const net_addr_t *to, const net_addr_t *from, int client_so
 	{
 		new_peer = true; // it will be new peer
 
-		if (FWD_peers_count() >= maxclients->integer)
+		if (FWD_peers_full())
 			return NULL; // we already full!
 
 		// NOTE: socket allocated here! Do not forget free it!!!
@@ -468,6 +468,20 @@ int FWD_peers_count(void)
 	}
 
 	return cnt;
+}
+
+qbool FWD_peers_full(void)
+{
+	int limit = maxclients->integer;
+#ifdef _WIN32
+	int listener_count = net_socket6 == INVALID_SOCKET ? 1 : 2;
+	int socket_limit = FD_SETSIZE - listener_count;
+
+	// Winsock silently leaves sockets out of a full fd_set.
+	if (limit > socket_limit)
+		limit = socket_limit;
+#endif
+	return FWD_peers_count() >= limit;
 }
 
 //======================================================
