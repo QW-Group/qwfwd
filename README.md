@@ -24,6 +24,24 @@ DNS names in `prx`, `masters`, and `masters_filter_servers` work as before. If a
 name is only resolvable through Avahi, use its IP address or add an entry to
 `/etc/hosts` on the machine running qwfwd.
 
+## IPv6 game forwarding
+
+Use `set net_ip6 "::"` in `qwfwd.cfg` to listen on all IPv6 addresses
+alongside IPv4 on the same `net_port`. qwfwd replies from the address the
+client reached. Set `net_ip6` to a specific IPv6 address to bind only that
+address, or leave it empty to disable the IPv6 listener. The existing
+`net_ip` and positional bind address still configure IPv4.
+
+A client can forward to a game server of either address family. Use
+`[2001:db8::1]:27500` in `prx` for an IPv6 literal with a port. For
+hostnames, the resolver honors the hosts file and DNS search order. For
+each DNS name it tries A first and queries AAAA only if it gets no IPv4
+address. The destination family is independent of the listener settings.
+
+`whitelistadd`, `whitelistremove`, `addip`, and `removeip` accept IPv6
+literals. An IPv6 ban matches a single address. Existing IPv4 wildcard bans
+keep their meaning.
+
 ## Building binaries
 
 ### Build from source with CMake

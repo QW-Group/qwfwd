@@ -3,7 +3,7 @@
 #define WHITELIST_MAX_ADDRS 4096
 
 static int whitelist_count;
-static unsigned int whitelist[WHITELIST_MAX_ADDRS];
+static net_addr_t whitelist[WHITELIST_MAX_ADDRS];
 
 static void Cmd_Whitelist_f (void);
 static void Cmd_WhitelistAdd_f (void);
@@ -19,9 +19,10 @@ void Whitelist_Init(void)
 	Cmd_AddCommand("whitelistpurge", Cmd_WhitelistPurge_f);
 }
 
-qbool SV_IsWhitelisted(struct sockaddr_in *addr)
+qbool SV_IsWhitelisted(const net_addr_t *addr)
 {
 	int i;
+	char text[NET_ADDRSTRLEN];
 
 	if (!whitelist_count)
 	{
@@ -30,37 +31,36 @@ qbool SV_IsWhitelisted(struct sockaddr_in *addr)
 
 	for (i = 0; i < whitelist_count; i++)
 	{
-		if (addr->sin_addr.s_addr == whitelist[i])
+		if (NET_CompareBaseAddress(addr, &whitelist[i]))
 		{
 			Sys_DPrintf("connection from %s allowed: address found in whitelist\n",
-				inet_ntoa(addr->sin_addr));
+				NET_BaseAdrToString(addr, text, sizeof(text)));
 			return true;
 		}
 	}
 
 	Sys_DPrintf("connection from %s dropped: address NOT in whitelist\n",
-		inet_ntoa(addr->sin_addr));
+		NET_BaseAdrToString(addr, text, sizeof(text)));
 	return false;
 }
 
 static void Cmd_Whitelist_f(void)
 {
-	struct in_addr addr;
+	char text[NET_ADDRSTRLEN];
 	int i;
 
 	Sys_Printf("whitelist: %d addresses\n", whitelist_count);
 
 	for (i = 0; i < whitelist_count; i++)
 	{
-		addr.s_addr = whitelist[i];
-		Sys_Printf("%s\n", inet_ntoa(addr));
+		Sys_Printf("%s\n", NET_BaseAdrToString(&whitelist[i], text, sizeof(text)));
 	}
 }
 
 static void Cmd_WhitelistAdd_f(void)
 {
 	char *ip_str;
-	int ip;
+	net_addr_t ip;
 	int i;
 
 	if (Cmd_Argc() != 2)
@@ -77,8 +77,7 @@ static void Cmd_WhitelistAdd_f(void)
 
 	ip_str = Cmd_Argv(1);
 
-	ip = inet_addr(ip_str);
-	if (ip == INADDR_NONE)
+	if (!NET_ParseNumericAddress(ip_str, &ip) || (ip.sa.sa_family == AF_INET && ip.v4.sin_addr.s_addr == INADDR_NONE))
 	{
 		Sys_Printf("error: invalid IP address %s\n", ip_str);
 		return;
@@ -86,7 +85,7 @@ static void Cmd_WhitelistAdd_f(void)
 
 	for (i = 0; i < whitelist_count; i++)
 	{
-		if (ip == whitelist[i])
+		if (NET_CompareBaseAddress(&ip, &whitelist[i]))
 		{
 			Sys_Printf("error: %s has already been added to the whitelist\n", ip_str);
 			return;
@@ -100,7 +99,7 @@ static void Cmd_WhitelistAdd_f(void)
 static void Cmd_WhitelistRemove_f(void)
 {
 	char *ip_str;
-	int ip;
+	net_addr_t ip;
 	int i;
 	int j;
 
@@ -112,8 +111,7 @@ static void Cmd_WhitelistRemove_f(void)
 
 	ip_str = Cmd_Argv(1);
 
-	ip = inet_addr(ip_str);
-	if (ip == INADDR_NONE)
+	if (!NET_ParseNumericAddress(ip_str, &ip) || (ip.sa.sa_family == AF_INET && ip.v4.sin_addr.s_addr == INADDR_NONE))
 	{
 		Sys_Printf("error: invalid IP address %s\n", ip_str);
 		return;
@@ -121,7 +119,7 @@ static void Cmd_WhitelistRemove_f(void)
 
 	for (i = 0; i < whitelist_count; i++)
 	{
-		if (whitelist[i] == ip)
+		if (NET_CompareBaseAddress(&whitelist[i], &ip))
 		{
 			for (j = i; j < whitelist_count - 1; j++)
 			{
@@ -140,5 +138,5 @@ static void Cmd_WhitelistRemove_f(void)
 void Cmd_WhitelistPurge_f(void)
 {
 	whitelist_count = 0;
-	memset(whitelist, 0, WHITELIST_MAX_ADDRS * sizeof(unsigned int));
+	memset(whitelist, 0, sizeof(whitelist));
 }

@@ -138,6 +138,15 @@ DWORD WINAPI FWD_proc(void *lpParameter)
 
 	Whitelist_Init();
 
+#ifdef _WIN32
+	{
+		// IPv6 whitelist and ban entries may be parsed before opening listeners.
+		WSADATA winsockdata;
+		if (WSAStartup(MAKEWORD(2, 2), &winsockdata))
+			Sys_Error("WinSock initialization failed");
+	}
+#endif
+
 	// now exec our cfg
 	Cbuf_InsertText ("exec qwfwd.cfg\n");
 	Cbuf_Execute();
