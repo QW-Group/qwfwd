@@ -416,6 +416,7 @@ int				NET_GetPacket(int s, sizebuf_t *msg);
 void				NET_SendPacket(int s, int length, const void *data, const net_addr_t *to);
 int				NET_UDP_OpenSocket(int family, const net_addr_t *local);
 qbool				NET_ParseIPv4(const char *host, struct in_addr *address);
+qbool				NET_SplitHostPort(char *host, const char **port);
 qbool				NET_ParseNumericAddress(const char *host, net_addr_t *address);
 void				NET_CopyAddress(net_addr_t *address, const struct sockaddr *source, size_t length);
 unsigned short		NET_GetPort(const net_addr_t *address);
@@ -482,6 +483,7 @@ void				Info_SetValueForKeyEx (char *s, const char *key, const char *value, unsi
 //
 
 #define MAX_MASTERS 8
+#define MAX_MASTER_ADDRESSES (2 * MAX_MASTERS) // one slot per family for each master
 #define MAX_SV_FILTERS 16
 
 void				QRY_Init(void);
