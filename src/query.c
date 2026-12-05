@@ -51,7 +51,7 @@ typedef struct masters
 
 	int						heartbeat_sequence;		// heartbeat sequence number
 
-	master_t				master[MAX_MASTERS];	// masters fixed size array, I am lazy
+	master_t				master[MAX_MASTER_ADDRESSES];
 } masters_t;
 
 // single server struct
@@ -76,6 +76,7 @@ static masters_t masters;
 typedef struct
 {
 	cvar_t *source;
+	int family;
 	char *next;
 	unsigned int generation;
 	int count;
@@ -94,7 +95,9 @@ typedef struct
 	char name[];
 } qry_request_t;
 
-static qry_lookup_t master_lookup, filter_lookup;
+static qry_lookup_t master_lookup = {.family = AF_INET};
+static qry_lookup_t master6_lookup = {.family = AF_INET6};
+static qry_lookup_t filter_lookup = {.family = AF_INET};
 static net_addr_t server_filters[MAX_SV_FILTERS];
 static qbool filters_reloading;
 
@@ -114,34 +117,35 @@ static void QRY_LookupReply(const net_addr_t *address, void *arg)
 
 	// Commands can change the cvar before QRY_Frame observes the change.
 	if (!ps.wanttoexit && list->generation == request->generation && !list->source->modified &&
-		(list != &master_lookup || !masters_query->modified))
+		(list == &filter_lookup || !masters_query->modified))
 	{
 		list->pending--;
-		if (address)
+		if (address && address->sa.sa_family == list->family)
 		{
 			net_addr_t addr = *address;
-			addr.v4.sin_port = request->port;
+			NET_SetPort(&addr, request->port);
 			if (request->add(request->name, &addr))
 				list->count++;
 		}
-		else
+		else if (list != &master6_lookup)
 		{
-			Sys_Printf("%s: could not resolve %s\n", list->source->name, request->name);
+			Sys_Printf("%s: could not resolve IPv4 address for %s\n", list->source->name, request->name);
 		}
 	}
 
 	Sys_free(request);
 }
 
-static void QRY_LookupNames(qry_lookup_t *list, int limit, int default_port, qry_add_address_t add)
+static void QRY_LookupNames(qry_lookup_t *list, int limit, unsigned short default_port, qry_add_address_t add)
 {
 	while (list->next && list->count + list->pending < limit)
 	{
 		net_addr_t addr = {0};
 		qry_request_t *request;
-		char host[1024], *colon;
+		char host[1024];
+		const char *service;
 		char *next = COM_Parse(list->next);
-		int port = 0;
+		unsigned short port;
 
 		if (!next)
 		{
@@ -150,23 +154,27 @@ static void QRY_LookupNames(qry_lookup_t *list, int limit, int default_port, qry
 		}
 
 		strlcpy(host, com_token, sizeof(host));
-		colon = strchr(host, ':');
-		if (colon)
+		if (!NET_SplitHostPort(host, &service))
 		{
-			*colon = 0;
-			if (default_port)
-				port = atoi(colon + 1);
+			if (list->family == AF_INET)
+				Sys_Printf("%s: invalid address %s\n", list->source->name, com_token);
+			list->next = next;
+			continue;
 		}
-		addr.v4.sin_family = AF_INET;
-		addr.v4.sin_port = htons((unsigned short)((port > 0 && port < 65535) ? port : default_port));
 
-		if (!host[0])
+		port = default_port;
+		if (default_port && service)
 		{
-			Sys_Printf("%s: empty hostname in %s\n", list->source->name, com_token);
+			long number = strtol(service, NULL, 10);
+
+			if (number > 0 && number <= 65535)
+				port = (unsigned short)number;
 		}
-		else if (NET_ParseIPv4(host, &addr.v4.sin_addr))
+
+		if (NET_ParseNumericAddress(host, &addr))
 		{
-			if (add(com_token, &addr))
+			NET_SetPort(&addr, port);
+			if (addr.sa.sa_family == list->family && add(com_token, &addr))
 				list->count++;
 		}
 		else
@@ -178,9 +186,9 @@ static void QRY_LookupNames(qry_lookup_t *list, int limit, int default_port, qry
 			request->list = list;
 			request->generation = list->generation;
 			request->add = add;
-			request->port = addr.v4.sin_port;
+			request->port = port;
 			strcpy(request->name, com_token);
-			if (!NET_DNS_Resolve(host, AF_INET, QRY_LookupReply, request))
+			if (!NET_DNS_Resolve(host, list->family, QRY_LookupReply, request))
 			{
 				Sys_free(request);
 				return; // The shared resolver is full. Retry this name on the next frame.
@@ -204,7 +212,7 @@ static master_t	*QRY_Master_ByAddr(net_addr_t *addr)
 	int						i;
 	master_t				*m;
 
-	for (i = 0, m = masters.master; i < MAX_MASTERS; i++, m++)
+	for (i = 0, m = masters.master; i < MAX_MASTER_ADDRESSES; i++, m++)
 	{
 		if (m->state != ms_used)
 			continue; // master slot unused
@@ -227,7 +235,7 @@ static qbool QRY_AddMaster(const char *master, net_addr_t *addr)
 		return false;
 	}
 
-	for (i = 0, m = masters.master; i < MAX_MASTERS; i++, m++)
+	for (i = 0, m = masters.master; i < MAX_MASTER_ADDRESSES; i++, m++)
 	{
 		if (m->state == ms_used)
 			continue; // master slot used
@@ -249,7 +257,7 @@ static void QRY_Cmd_Heartbeat_f(void)
 {
 	int i;
 
-	for (i = 0; i < MAX_MASTERS; i++)
+	for (i = 0; i < MAX_MASTER_ADDRESSES; i++)
 		masters.master[i].next_heartbeat = 0;
 }
 
@@ -273,10 +281,13 @@ static void QRY_UpdateMasters(void)
 	{
 		QRY_MastersInit();
 		QRY_ResetLookup(&master_lookup);
+		QRY_ResetLookup(&master6_lookup);
 		masters_list->modified = masters_query->modified = false;
 	}
 
 	QRY_LookupNames(&master_lookup, MAX_MASTERS, QW_DEFAULT_MASTER_SERVER_PORT, QRY_AddMaster);
+	if (net_socket6 != INVALID_SOCKET)
+		QRY_LookupNames(&master6_lookup, MAX_MASTERS, QW_DEFAULT_MASTER_SERVER_PORT, QRY_AddMaster);
 }
 
 // query master servers
@@ -291,10 +302,10 @@ static void QRY_QueryMasters(void)
 	if (!masters_query->integer || filters_reloading)
 		return;
 
-	for (i = 0, m = masters.master; i < MAX_MASTERS; i++, m++)
+	for (i = 0, m = masters.master; i < MAX_MASTER_ADDRESSES; i++, m++)
 	{
-		if (m->state != ms_used)
-			continue; // master slot not used
+		if (m->state != ms_used || m->addr.sa.sa_family != AF_INET)
+			continue; // The legacy list query is IPv4-only.
 
 		if (current_time <= m->next_query)
 			continue; // not yet
@@ -314,15 +325,21 @@ static void QRY_HeartbeatMasters(void)
 	int			i, len = 0;
 	master_t	*m;
 	time_t		current_time = time(NULL);
-	char		buf[] = "xxx.xxx.xxx.xxx:xxxxx";
+	char		buf[NET_ADDRSTRLEN];
 
 	// do we need heartbeat masters?
 	if (!masters_heartbeat->integer)
 		return;
 
-	for (i = 0, m = masters.master; i < MAX_MASTERS; i++, m++)
+	for (i = 0, m = masters.master; i < MAX_MASTER_ADDRESSES; i++, m++)
 	{
+		int socket_fd;
+
 		if (m->state != ms_used || current_time < m->next_heartbeat)
+			continue;
+
+		socket_fd = m->addr.sa.sa_family == AF_INET6 ? net_socket6 : net_socket;
+		if (socket_fd == INVALID_SOCKET)
 			continue;
 
 		if (!len)
@@ -335,7 +352,7 @@ static void QRY_HeartbeatMasters(void)
 		}
 
 		Sys_DPrintf("heartbeat master: %s\n", NET_AdrToString(&m->addr, buf, sizeof(buf)));
-		NET_SendPacket(net_socket, len, string, &m->addr);
+		NET_SendPacket(socket_fd, len, string, &m->addr);
 		m->next_heartbeat = current_time + QW_MASTER_HEARTBEAT_SECONDS;
 	}
 }
@@ -366,25 +383,14 @@ void SVC_QRY_ParseMasterReply(void)
 
 	Sys_DPrintf ("master server reply from %s:%d\n", inet_ntoa(net_from.v4.sin_addr), (int)ntohs(net_from.v4.sin_port));
 
-	// is it reply from registered master server or someone trying to do some evil things?
-	for (i = 0, m = masters.master; i < MAX_MASTERS; i++, m++)
-	{
-		if (m->state != ms_used)
-			continue; // master slot not used
-
-		if (NET_CompareAddress(&net_from, &m->addr))
-		{
-			// OK - it is reply from registered master server
-			m->next_query = time(NULL) + QW_MASTER_QUERY_TIME; // delay next query for some time
-			break;
-		}
-	}
-
-	if (i >= MAX_MASTERS)
+	m = QRY_Master_ByAddr(&net_from);
+	if (!m)
 	{
 		Sys_Printf("Reply from not registered master server\n");
 		return;
 	}
+
+	m->next_query = time(NULL) + QW_MASTER_QUERY_TIME;
 
 	Sys_DPrintf("master server returned %d bytes\n", ret);
 
@@ -720,7 +726,7 @@ void QRY_Init(void)
 	masters_list		= Cvar_Get("masters",			QW_DEFAULT_MASTER_SERVERS, 0);
 	masters_filter_servers = Cvar_Get("masters_filter_servers",	QW_DEFAULT_SV_FILTER, 0);
 
-	master_lookup.source = masters_list;
+	master_lookup.source = master6_lookup.source = masters_list;
 	filter_lookup.source = masters_filter_servers;
 
 	Cmd_AddCommand("svlist", QRY_Cmd_SvList_f);

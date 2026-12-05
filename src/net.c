@@ -318,6 +318,36 @@ void NET_CopyAddress(net_addr_t *address, const struct sockaddr *source, size_t 
 	}
 }
 
+// Split a destination in place. IPv6 literals with a port use brackets.
+qbool NET_SplitHostPort(char *host, const char **port)
+{
+	qbool bracketed = *host == '[';
+
+	*port = NULL;
+	if (bracketed)
+	{
+		char *end = strchr(host, ']');
+		if (!end || (end[1] && end[1] != ':'))
+			return false;
+		*port = end[1] ? end + 2 : NULL;
+		*end = 0;
+		memmove(host, host + 1, end - host);
+		if (!strchr(host, ':'))
+			return false;
+	}
+	else
+	{
+		char *colon = strchr(host, ':');
+		if (colon && !strchr(colon + 1, ':'))
+		{
+			*colon = 0;
+			*port = colon + 1;
+		}
+	}
+
+	return *host && !strpbrk(host, "[]");
+}
+
 qbool NET_ParseNumericAddress(const char *host, net_addr_t *address)
 {
 	struct in_addr ipv4;

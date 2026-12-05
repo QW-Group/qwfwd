@@ -484,35 +484,12 @@ static void SVC_StartConnect(connect_request_t *request, const net_addr_t *addre
 	}
 }
 
-// Split a destination in place. IPv6 literals with a port use brackets.
 static int SVC_ParseTarget(char *host, int default_port, net_addr_t *address)
 {
-	char *port = NULL;
-	qbool bracketed = *host == '[';
+	const char *port;
 	unsigned long number;
 
-	if (bracketed)
-	{
-		char *end = strchr(host, ']');
-		if (!end || (end[1] && end[1] != ':'))
-			return 0;
-		port = end[1] ? end + 2 : NULL;
-		*end = 0;
-		memmove(host, host + 1, end - host);
-		if (!strchr(host, ':'))
-			return 0;
-	}
-	else
-	{
-		char *colon = strchr(host, ':');
-		if (colon && !strchr(colon + 1, ':'))
-		{
-			*colon = 0;
-			port = colon + 1;
-		}
-	}
-
-	if (!*host || strpbrk(host, "[]"))
+	if (!NET_SplitHostPort(host, &port))
 		return 0;
 	if (!NET_ParseNumericAddress(host, address) && strchr(host, ':'))
 		return 0;
