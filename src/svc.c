@@ -699,7 +699,7 @@ qbool SV_ConnectionlessPacket(void)
 
 	MSG_BeginReading ();
 
-	if (!QRY_HandleMasterReply())
+	if (!QRY_HandleMasterReply() && !QRY_SV_ChallengeReply())
 	{
 		MSG_ReadLong ();		// skip the -1 marker
 

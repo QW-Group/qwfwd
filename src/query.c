@@ -5,8 +5,12 @@
 #include "qwfwd.h"
 
 #define QW_SERVER_RATE (0.1) // seconds, accept fraction, how frequently sent ONE packet to some server, so 0.1 means one packet per 1/10 of second
+#define QW_SERVER_CHALLENGE_QUERY "\xff\xff\xff\xff" "getchallenge\n"
 #define QW_SERVER_PING_QUERY "\xff\xff\xff\xffk\n"
 #define QW_SERVER_MIN_PING_REQUEST_TIME 60 // seconds, minimal time interval allowed to sent ping, so we do not spam server too fast
+#define QW_SERVER_CHALLENGE_INTERVAL (5 * 60) // seconds between successful protocol checks
+#define QW_SERVER_CHALLENGE_RETRY 60 // seconds between attempts with no answer
+#define QW_SERVER_CHALLENGE_TIMEOUT 10 // seconds to wait for a challenge reply
 #define QW_SERVER_DEAD_TIME (60 * 60) // seconds, if we do not get reply from server in this time, guess server is DEAD
 
 
@@ -63,10 +67,13 @@ typedef struct server
 {
 	net_addr_t		addr;			// addr
 
+	qbool					qw_confirmed;	// QuakeWorld support confirmed by a challenge reply.
 	qbool					reply;			// true if we get reply after ping packet was sent,
 											// reset to false each time we sent packet
-	double					ping_sent_at;	// last time when we send ping request, so we can calculate ping time
-	double					last_seen_at;	// last ping reply, or master listing if we cannot ping
+	double					ping_sent_at;	// Last RTT ping send time, or zero before the first ping.
+	double					next_challenge_at; // Earliest time to send the next protocol check.
+	double					challenge_deadline; // Time by which a pending reply must arrive, or zero when idle.
+	double					last_seen_at;	// discovery time or most recent response
 	int						ping;			// ping to that server in milliseconds
 
 	struct server			*next;			// next server in linked list
@@ -538,12 +545,12 @@ static void QRY_SV_Add(net_addr_t *addr)
 		sv = Sys_malloc(sizeof(*sv));
 		sv->addr = *addr;
 		sv->ping = 0xFFFF; // mark as unreachable
+		sv->last_seen_at = Sys_DoubleTime();
 		sv->next = servers;
 		servers = sv;
 		(*count)++;
 	}
-
-	if (addr->sa.sa_family == AF_INET6 && net_socket6 == INVALID_SOCKET)
+	else if (addr->sa.sa_family == AF_INET6 && net_socket6 == INVALID_SOCKET)
 		sv->last_seen_at = Sys_DoubleTime();
 }
 
@@ -584,6 +591,11 @@ static void QRY_SV_free(server_t *sv, qbool unlink)
 	Sys_free(sv);
 }
 
+static qbool QRY_SV_ChallengeExpired(const server_t *sv, double current)
+{
+	return sv->challenge_deadline && current >= sv->challenge_deadline;
+}
+
 static void QRY_SV_PingServers(void)
 {
 	static int		idx;
@@ -614,8 +626,16 @@ static void QRY_SV_PingServers(void)
 	if (!sv)
 		return; // hm, should not be the case...
 
+	if (QRY_SV_ChallengeExpired(sv, current))
+	{
+		sv->challenge_deadline = 0;
+		sv->qw_confirmed = false;
+		sv->reply = false;
+		sv->ping = 0xFFFF;
+	}
+
 	socket_fd = sv->addr.sa.sa_family == AF_INET6 ? net_socket6 : net_socket;
-	last_check = socket_fd == INVALID_SOCKET ? current : sv->ping_sent_at;
+	last_check = socket_fd == INVALID_SOCKET || !sv->qw_confirmed ? current : sv->ping_sent_at;
 
 	// check for dead server
 	if (!sv->reply && last_check - sv->last_seen_at > QW_SERVER_DEAD_TIME)
@@ -631,13 +651,58 @@ static void QRY_SV_PingServers(void)
 	if (socket_fd == INVALID_SOCKET)
 		return;
 
-	if (sv->ping_sent_at && current - sv->ping_sent_at < QW_SERVER_MIN_PING_REQUEST_TIME)
-		return; // do not spam server
+	// Give a due protocol check this turn's probe without changing the RTT timer.
+	if (current >= sv->next_challenge_at)
+	{
+		sv->next_challenge_at = current + QW_SERVER_CHALLENGE_RETRY;
+		sv->challenge_deadline = current + QW_SERVER_CHALLENGE_TIMEOUT;
+		NET_SendPacket(socket_fd, sizeof(QW_SERVER_CHALLENGE_QUERY) - 1, QW_SERVER_CHALLENGE_QUERY, &sv->addr);
+		return;
+	}
 
-	sv->ping_sent_at = current; // remember when we sent ping
+	if (!sv->qw_confirmed || (sv->ping_sent_at && current - sv->ping_sent_at < QW_SERVER_MIN_PING_REQUEST_TIME))
+		return;
+
+	sv->ping_sent_at = current;
 	sv->reply = false; // reset reply flag
 
-	NET_SendPacket(socket_fd, sizeof(QW_SERVER_PING_QUERY)-1, QW_SERVER_PING_QUERY, &sv->addr);
+	NET_SendPacket(socket_fd, sizeof(QW_SERVER_PING_QUERY) - 1, QW_SERVER_PING_QUERY, &sv->addr);
+}
+
+qbool QRY_SV_ChallengeReply(void)
+{
+	const byte *first, *cursor, *end;
+	server_t *sv;
+	char buf[NET_ADDRSTRLEN];
+	double current;
+
+	if (!masters_query->integer || net_message.cursize < 6 || net_message.data[4] != S2C_CHALLENGE)
+		return false;
+
+	end = net_message.data + net_message.cursize;
+	first = net_message.data + 5;
+	if (*first == '-')
+		first++;
+	for (cursor = first; cursor < end && *cursor >= '0' && *cursor <= '9'; cursor++)
+		;
+	// The decimal challenge can end at the datagram boundary, at a newline,
+	// or at a NUL before the server's binary protocol extensions.
+	if (cursor == first || (cursor != end && *cursor != '\0' && (*cursor != '\n' || cursor + 1 != end)))
+		return false;
+
+	sv = QRY_SV_ByAddr(&net_from);
+	current = Sys_DoubleTime();
+	if (!sv || !sv->challenge_deadline || QRY_SV_ChallengeExpired(sv, current))
+		return false;
+
+	if (!sv->qw_confirmed)
+		sv->ping_sent_at = 0; // Measure the first RTT at the next opportunity.
+	sv->qw_confirmed = true;
+	sv->challenge_deadline = 0;
+	sv->next_challenge_at = current + QW_SERVER_CHALLENGE_INTERVAL;
+	sv->last_seen_at = current;
+	Sys_DPrintf("QuakeWorld server confirmed: %s\n", NET_AdrToString(&sv->addr, buf, sizeof(buf)));
+	return true;
 }
 
 qbool QRY_SV_PingReply(void)
@@ -653,7 +718,7 @@ qbool QRY_SV_PingReply(void)
 	}
 
 	sv = QRY_SV_ByAddr(&net_from);
-	if (!sv || !sv->ping_sent_at)
+	if (!sv || !sv->qw_confirmed || !sv->ping_sent_at)
 		return false;
 
 	current = Sys_DoubleTime();
@@ -778,6 +843,7 @@ static void QRY_Cmd_SvList_f(void)
 {
 	server_t	*sv;
 	int idx;
+	double current = Sys_DoubleTime();
 	const int address_width = sizeof("xxx.xxx.xxx.xxx:xxxxx") - 1;
 	char ipport[NET_ADDRSTRLEN];
 
@@ -785,10 +851,13 @@ static void QRY_Cmd_SvList_f(void)
 	Sys_Printf("### %-*s ping\n", address_width, "address");
 	Sys_Printf("--------------------------------------\n");
 
-	for (idx = 1, sv = servers; sv; sv = sv->next, idx++)
+	for (idx = 1, sv = servers; sv; sv = sv->next)
 	{
+		if (!sv->qw_confirmed || QRY_SV_ChallengeExpired(sv, current))
+			continue;
 		Sys_Printf("%3d %-*s %d\n",
 			idx, address_width, NET_AdrToString(&sv->addr, ipport, sizeof(ipport)), (int)sv->ping);
+		idx++;
 	}
 
 	Sys_Printf("--------------------------------------\n");
