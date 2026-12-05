@@ -489,6 +489,7 @@ void				Info_SetValueForKeyEx (char *s, const char *key, const char *value, unsi
 
 void				QRY_Init(void);
 void				QRY_Frame(void);
+int					QRY_ProbeTimeoutUs(int max_usec);
 qbool				QRY_SV_ChallengeReply(void);
 qbool				QRY_SV_PingReply(void);
 qbool				QRY_IsExtendedMasterReply(const byte *packet, size_t length);

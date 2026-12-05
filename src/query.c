@@ -4,7 +4,11 @@
 
 #include "qwfwd.h"
 
-#define QW_SERVER_RATE (0.1) // seconds, accept fraction, how frequently sent ONE packet to some server, so 0.1 means one packet per 1/10 of second
+#define QW_SERVER_PROBE_BATCHES_PER_SECOND 10
+#define QW_SERVER_PROBE_INTERVAL (1.0 / QW_SERVER_PROBE_BATCHES_PER_SECOND)
+#define QW_SERVER_PROBE_TARGET_SECONDS 20
+#define QW_SERVER_PROBE_MIN_RATE 10
+#define QW_SERVER_PROBE_MAX_RATE (5 * QW_SERVER_PROBE_BATCHES_PER_SECOND)
 #define QW_SERVER_CHALLENGE_QUERY "\xff\xff\xff\xff" "getchallenge\n"
 #define QW_SERVER_PING_QUERY "\xff\xff\xff\xffk\n"
 #define QW_SERVER_MIN_PING_REQUEST_TIME 60 // seconds, minimal time interval allowed to sent ping, so we do not spam server too fast
@@ -81,6 +85,9 @@ typedef struct server
 
 static int sv_count[2]; // IPv6 discovery must leave the IPv4 pingstatus capacity intact.
 static server_t *servers;
+static server_t *probe_cursor;	// Next candidate in the round-robin scan.
+static double next_probe_batch;	// Earliest time to send another batch.
+static int probe_fraction;	// Remainder of the per-second rate divided over batches.
 static masters_t masters;
 
 typedef struct
@@ -499,21 +506,6 @@ qbool QRY_HandleMasterReply(void)
 
 static qbool QRY_FL_Filtered(net_addr_t *addr); // forward reference
 
-// return server by pseudo index
-static server_t	*QRY_SV_ByIndex(int idx)
-{
-	server_t	*sv;
-
-	if (idx < 0)
-		return NULL;
-
-	for (sv = servers; sv; sv = sv->next, idx--)
-		if (!idx)
-			return sv;
-
-	return NULL;
-}
-
 static server_t *QRY_SV_ByAddr(net_addr_t *addr)
 {
 	server_t	*sv;
@@ -586,6 +578,9 @@ static void QRY_SV_free(server_t *sv, qbool unlink)
 		}
 	}
 
+	if (probe_cursor == sv)
+		probe_cursor = sv->next;
+
 	// free all data related to server
 	sv_count[sv->addr.sa.sa_family == AF_INET6]--;
 	Sys_free(sv);
@@ -596,35 +591,10 @@ static qbool QRY_SV_ChallengeExpired(const server_t *sv, double current)
 	return sv->challenge_deadline && current >= sv->challenge_deadline;
 }
 
-static void QRY_SV_PingServers(void)
+static qbool QRY_SV_ProbeServer(server_t *sv, double current)
 {
-	static int		idx;
-	static double	last;
-
-	double			current = Sys_DoubleTime(); // we need double time for ping measurement
-	server_t		*sv;
 	int socket_fd;
 	double last_check;
-
-	// do not ping servers since we do not query masters
-	if (!masters_query->integer)
-		return;
-
-	if (!servers)
-		return; // nothing to do
-
-	if (current - last < QW_SERVER_RATE)
-		return; // do not ping servers too fast
-
-	last = current;
-
-	idx = (int)max(0, idx);
-	sv = QRY_SV_ByIndex(idx++);
-	if (!sv)
-		sv = QRY_SV_ByIndex(idx = 0); // can't find server by index, try with index 0
-
-	if (!sv)
-		return; // hm, should not be the case...
 
 	if (QRY_SV_ChallengeExpired(sv, current))
 	{
@@ -644,12 +614,11 @@ static void QRY_SV_PingServers(void)
 		Sys_DPrintf("dead -> %s\n", NET_AdrToString(&sv->addr, buf, sizeof(buf)));
 
 		QRY_SV_free(sv, true); // remove damn server, however master server may add it back...
-		idx--; // step back index
-		return;
+		return false;
 	}
 
 	if (socket_fd == INVALID_SOCKET)
-		return;
+		return false;
 
 	// Give a due protocol check this turn's probe without changing the RTT timer.
 	if (current >= sv->next_challenge_at)
@@ -657,16 +626,65 @@ static void QRY_SV_PingServers(void)
 		sv->next_challenge_at = current + QW_SERVER_CHALLENGE_RETRY;
 		sv->challenge_deadline = current + QW_SERVER_CHALLENGE_TIMEOUT;
 		NET_SendPacket(socket_fd, sizeof(QW_SERVER_CHALLENGE_QUERY) - 1, QW_SERVER_CHALLENGE_QUERY, &sv->addr);
-		return;
+		return true;
 	}
 
 	if (!sv->qw_confirmed || (sv->ping_sent_at && current - sv->ping_sent_at < QW_SERVER_MIN_PING_REQUEST_TIME))
-		return;
+		return false;
 
 	sv->ping_sent_at = current;
 	sv->reply = false; // reset reply flag
 
 	NET_SendPacket(socket_fd, sizeof(QW_SERVER_PING_QUERY) - 1, QW_SERVER_PING_QUERY, &sv->addr);
+	return true;
+}
+
+static int QRY_SV_AvailableCount(void)
+{
+	return (net_socket != INVALID_SOCKET ? sv_count[0] : 0) +
+	       (net_socket6 != INVALID_SOCKET ? sv_count[1] : 0);
+}
+
+int QRY_ProbeTimeoutUs(int max_usec)
+{
+	double remaining_usec;
+
+	if (!masters_query->integer || !QRY_SV_AvailableCount())
+		return max_usec;
+
+	remaining_usec = (next_probe_batch - Sys_DoubleTime()) * 1000000.0;
+	if (remaining_usec <= 0)
+		return 0;
+	if (remaining_usec >= max_usec)
+		return max_usec;
+	return (int)remaining_usec + 1; // Round up to avoid waking early.
+}
+
+static void QRY_SV_ProbeServers(void)
+{
+	int rate, budget;
+	int remaining = sv_count[0] + sv_count[1];
+
+	if (!masters_query->integer || !remaining || Sys_DoubleTime() < next_probe_batch)
+		return;
+
+	rate = (QRY_SV_AvailableCount() + QW_SERVER_PROBE_TARGET_SECONDS - 1) / QW_SERVER_PROBE_TARGET_SECONDS;
+	rate = (int)bound(QW_SERVER_PROBE_MIN_RATE, rate, QW_SERVER_PROBE_MAX_RATE);
+	// Carry the fractional share only. Unused sends do not accumulate.
+	probe_fraction += rate;
+	budget = probe_fraction / QW_SERVER_PROBE_BATCHES_PER_SECOND;
+	probe_fraction %= QW_SERVER_PROBE_BATCHES_PER_SECOND;
+
+	while (budget && remaining-- && servers)
+	{
+		server_t *sv = probe_cursor ? probe_cursor : servers;
+		probe_cursor = sv->next;
+		if (QRY_SV_ProbeServer(sv, Sys_DoubleTime()))
+			budget--;
+	}
+
+	// Leave the full interval after the last send, even after a delayed frame.
+	next_probe_batch = Sys_DoubleTime() + QW_SERVER_PROBE_INTERVAL;
 }
 
 qbool QRY_SV_ChallengeReply(void)
@@ -872,7 +890,7 @@ void QRY_Frame(void)
 	QRY_UpdateMasters();			// update master servers
 	QRY_QueryMasters();				// request time to time server list from masters
 	QRY_HeartbeatMasters();			// send heartbeat to masters time to time
-	QRY_SV_PingServers();			// ping time to time normal qw servers
+	QRY_SV_ProbeServers();
 }
 
 //==============================================
