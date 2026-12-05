@@ -388,11 +388,10 @@ static void FWD_network_update(void)
 	#endif // _WIN32
 #endif
 
-	/* Sleep for some time, wake up immidiately if there input packet. */
-	tv.tv_sec = 0;
-	tv.tv_usec = 100000; // 100 ms
-
 retry:
+	/* Wake for input or the next probe batch, with a 100 ms housekeeping limit. */
+	tv.tv_sec = 0;
+	tv.tv_usec = QRY_ProbeTimeoutUs(100000);
 	retval = select(i1, &rfds, (fd_set *)0, (fd_set *)0, &tv);
 	if (retval < 0)
 	{
