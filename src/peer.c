@@ -287,11 +287,10 @@ static void FWD_ReadClients(int listener)
 		if (SV_IsBanned(&net_from))
 			continue;
 
-		if (net_from.sa.sa_family == AF_INET && net_message.cursize == 1 && net_message.data[0] == A2A_ACK)
+		if (net_message.cursize == 1 && net_message.data[0] == A2A_ACK)
 		{
-			QRY_SV_PingReply();
-
-			continue;
+			if (QRY_SV_PingReply() || net_from.sa.sa_family == AF_INET)
+				continue;
 		}
 
 		// answer STUN Binding requests (browser RTT probes) without forwarding them

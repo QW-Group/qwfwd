@@ -24,7 +24,7 @@ int					net_socket6 = INVALID_SOCKET;
 net_addr_t			net_from;
 int					net_from_socket;
 sizebuf_t			net_message;
-static byte			net_message_buffer[MSG_BUF_SIZE];
+static byte			net_message_buffer[65536]; // See NET_GetPacket for the normal game packet limit.
 
 //=============================================================================
 
@@ -66,7 +66,7 @@ static qbool NET_EnableIPv6PacketInfo(int s)
 #endif
 }
 
-static int NET_RecvIPv6Packet(int s, sizebuf_t *message, struct sockaddr_storage *from,
+static int NET_RecvIPv6Packet(int s, byte *data, int capacity, struct sockaddr_storage *from,
                              struct in6_pktinfo *pktinfo)
 {
 	net_pktinfo_control_t control;
@@ -74,7 +74,7 @@ static int NET_RecvIPv6Packet(int s, sizebuf_t *message, struct sockaddr_storage
 	int received;
 	int flags;
 #ifdef _WIN32
-	WSABUF payload = { (ULONG)message->maxsize, (char *)message->data };
+	WSABUF payload = { (ULONG)capacity, (char *)data };
 	WSAMSG msg = {0};
 	DWORD bytes;
 
@@ -89,7 +89,7 @@ static int NET_RecvIPv6Packet(int s, sizebuf_t *message, struct sockaddr_storage
 	received = (int)bytes;
 	flags = (int)msg.dwFlags;
 #else
-	struct iovec payload = { message->data, (size_t)message->maxsize };
+	struct iovec payload = { data, (size_t)capacity };
 	struct msghdr msg = {0};
 
 	msg.msg_name = from;
@@ -122,6 +122,7 @@ static int NET_RecvIPv6Packet(int s, sizebuf_t *message, struct sockaddr_storage
 int NET_GetPacket(int s, sizebuf_t *msg)
 {
 	int ret;
+	int capacity = msg->maxsize;
 	struct sockaddr_storage from = {0};
 	struct in6_pktinfo pktinfo = {0};
 	char text[NET_ADDRSTRLEN];
@@ -131,10 +132,15 @@ int NET_GetPacket(int s, sizebuf_t *msg)
 
 	net_from_socket = s;
 
+	// The read-only master parser can use the full UDP datagram on a listener.
+	// Keep the normal sizebuf capacity for game packet processing.
+	if (msg == &net_message && (s == net_socket || s == net_socket6))
+		capacity = sizeof(net_message_buffer);
+
 	if (net_ipv6_pktinfo && s == net_socket6)
-		ret = NET_RecvIPv6Packet(s, msg, &from, &pktinfo);
+		ret = NET_RecvIPv6Packet(s, msg->data, capacity, &from, &pktinfo);
 	else
-		ret = recvfrom(s, (char *)msg->data, msg->maxsize, 0, (struct sockaddr *)&from, &fromlen);
+		ret = recvfrom(s, (char *)msg->data, capacity, 0, (struct sockaddr *)&from, &fromlen);
 
 	if (ret == SOCKET_ERROR)
 	{
@@ -157,7 +163,7 @@ int NET_GetPacket(int s, sizebuf_t *msg)
 	}
 
 	NET_CopyAddress(&net_from, (const struct sockaddr *)&from, fromlen);
-	if (ret >= msg->maxsize)
+	if (ret >= capacity || (ret >= msg->maxsize && !QRY_IsExtendedMasterReply(msg->data, ret)))
 	{
 		Sys_Printf ("NET_GetPacket: Oversize packet from %s\n", NET_BaseAdrToString(&net_from, text, sizeof(text)));
 		return false;
@@ -538,7 +544,7 @@ void NET_Init (void)
 	}
 
 	// init the message buffer
-	SZ_InitEx(&net_message, net_message_buffer, sizeof(net_message_buffer), false);
+	SZ_InitEx(&net_message, net_message_buffer, MSG_BUF_SIZE, false);
 
 	Sys_DPrintf("UDP Initialized\n");
 }

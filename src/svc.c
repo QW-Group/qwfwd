@@ -699,12 +699,7 @@ qbool SV_ConnectionlessPacket(void)
 
 	MSG_BeginReading ();
 
-	if (QRY_IsMasterReply())
-	{
-		if (net_from.sa.sa_family == AF_INET)
-			SVC_QRY_ParseMasterReply();
-	}
-	else
+	if (!QRY_HandleMasterReply() && !QRY_SV_ChallengeReply())
 	{
 		MSG_ReadLong ();		// skip the -1 marker
 

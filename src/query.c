@@ -5,12 +5,19 @@
 #include "qwfwd.h"
 
 #define QW_SERVER_RATE (0.1) // seconds, accept fraction, how frequently sent ONE packet to some server, so 0.1 means one packet per 1/10 of second
+#define QW_SERVER_CHALLENGE_QUERY "\xff\xff\xff\xff" "getchallenge\n"
 #define QW_SERVER_PING_QUERY "\xff\xff\xff\xffk\n"
 #define QW_SERVER_MIN_PING_REQUEST_TIME 60 // seconds, minimal time interval allowed to sent ping, so we do not spam server too fast
+#define QW_SERVER_CHALLENGE_INTERVAL (5 * 60) // seconds between successful protocol checks
+#define QW_SERVER_CHALLENGE_RETRY 60 // seconds between attempts with no answer
+#define QW_SERVER_CHALLENGE_TIMEOUT 10 // seconds to wait for a challenge reply
 #define QW_SERVER_DEAD_TIME (60 * 60) // seconds, if we do not get reply from server in this time, guess server is DEAD
 
 
 #define QW_MASTER_QUERY "c\n"
+#define QW_MASTER_EXT_QUERY "\xff\xff\xff\xff" "getserversExt FTE-Quake 3 empty full ipv4 ipv6"
+#define QW_MASTER_REPLY "\xff\xff\xff\xff" "d\n"
+#define QW_MASTER_EXT_REPLY "\xff\xff\xff\xff" "getserversExtResponse"
 #define QW_MASTER_QUERY_TIME (60 * 30) // seconds, how frequently we query masters
 #define QW_MASTER_QUERY_TIME_SHORT 60 // seconds, how frequently we query master if we do not get reply from it yet
 #define QW_MASTERS_FORCE_RE_INIT (60 * 60 * 24) // seconds, force re-init masters time to time, so we add proper masters if there was some ip/dns changes
@@ -19,7 +26,7 @@
 #define QW_DEFAULT_MASTER_SERVERS "master.quake.world master.quakeservers.net"
 #define QW_DEFAULT_MASTER_SERVER_PORT 27000
 
-#define MAX_SERVERS 512 // we will not add more than that servers to our list, just for some sanity
+#define MAX_SERVERS_PER_FAMILY 512
 
 #define QW_DEFAULT_SV_FILTER "127.0.0.1" // some masters provide unusable servers, filter them.
 
@@ -40,6 +47,7 @@ typedef struct master
 {
 	master_state_t			state;		// master state
 	time_t					next_query;	// next time when query master server
+	time_t					next_extended_retry; // Extra getserversExt retry time, or zero when none is pending.
 	time_t					next_heartbeat;
 	net_addr_t		addr;		// master addr
 } master_t;
@@ -59,17 +67,19 @@ typedef struct server
 {
 	net_addr_t		addr;			// addr
 
+	qbool					qw_confirmed;	// QuakeWorld support confirmed by a challenge reply.
 	qbool					reply;			// true if we get reply after ping packet was sent,
 											// reset to false each time we sent packet
-	double					ping_sent_at;	// last time when we send ping request, so we can calculate ping time
-	double					ping_reply_at;	// last time when we receive ping reply from server,
-											// so we can guess is server dead etc
+	double					ping_sent_at;	// Last RTT ping send time, or zero before the first ping.
+	double					next_challenge_at; // Earliest time to send the next protocol check.
+	double					challenge_deadline; // Time by which a pending reply must arrive, or zero when idle.
+	double					last_seen_at;	// discovery time or most recent response
 	int						ping;			// ping to that server in milliseconds
 
 	struct server			*next;			// next server in linked list
 } server_t;
 
-static int sv_count;
+static int sv_count[2]; // IPv6 discovery must leave the IPv4 pingstatus capacity intact.
 static server_t *servers;
 static masters_t masters;
 
@@ -97,8 +107,8 @@ typedef struct
 
 static qry_lookup_t master_lookup = {.family = AF_INET};
 static qry_lookup_t master6_lookup = {.family = AF_INET6};
-static qry_lookup_t filter_lookup = {.family = AF_INET};
-static net_addr_t server_filters[MAX_SV_FILTERS];
+static qry_lookup_t filter_lookup[2] = {{.family = AF_INET}, {.family = AF_INET6}};
+static net_addr_t server_filters[2][MAX_SV_FILTERS_PER_FAMILY];
 static qbool filters_reloading;
 
 static void QRY_ResetLookup(qry_lookup_t *list)
@@ -117,7 +127,7 @@ static void QRY_LookupReply(const net_addr_t *address, void *arg)
 
 	// Commands can change the cvar before QRY_Frame observes the change.
 	if (!ps.wanttoexit && list->generation == request->generation && !list->source->modified &&
-		(list == &filter_lookup || !masters_query->modified))
+			(list->source == masters_filter_servers || !masters_query->modified))
 	{
 		list->pending--;
 		if (address && address->sa.sa_family == list->family)
@@ -127,7 +137,7 @@ static void QRY_LookupReply(const net_addr_t *address, void *arg)
 			if (request->add(request->name, &addr))
 				list->count++;
 		}
-		else if (list != &master6_lookup)
+		else if (list->family == AF_INET)
 		{
 			Sys_Printf("%s: could not resolve IPv4 address for %s\n", list->source->name, request->name);
 		}
@@ -296,7 +306,7 @@ static void QRY_QueryMasters(void)
 	int			i;
 	master_t	*m;
 	time_t		current_time = time(NULL);
-	char		buf[] = "xxx.xxx.xxx.xxx:xxxxx";
+	char		buf[NET_ADDRSTRLEN];
 
 	// Query only after the current filter list has finished resolving.
 	if (!masters_query->integer || filters_reloading)
@@ -304,16 +314,30 @@ static void QRY_QueryMasters(void)
 
 	for (i = 0, m = masters.master; i < MAX_MASTER_ADDRESSES; i++, m++)
 	{
-		if (m->state != ms_used || m->addr.sa.sa_family != AF_INET)
-			continue; // The legacy list query is IPv4-only.
+		int socket_fd;
+		qbool query_due = current_time > m->next_query;
+		qbool retry_due = m->next_extended_retry && current_time > m->next_extended_retry;
 
-		if (current_time <= m->next_query)
-			continue; // not yet
+		if (m->state != ms_used || (!query_due && !retry_due))
+			continue;
+
+		socket_fd = m->addr.sa.sa_family == AF_INET6 ? net_socket6 : net_socket;
+		if (socket_fd == INVALID_SOCKET)
+			continue;
 
 		Sys_DPrintf("query master: %s\n", NET_AdrToString(&m->addr, buf, sizeof(buf)));
-		
-		NET_SendPacket(net_socket, sizeof(QW_MASTER_QUERY), QW_MASTER_QUERY, &m->addr);
-		m->next_query = current_time + QW_MASTER_QUERY_TIME_SHORT; // delay next query for some time
+		m->next_extended_retry = 0;
+		if (query_due)
+		{
+			m->next_query = current_time + QW_MASTER_QUERY_TIME_SHORT;
+			if (m->addr.sa.sa_family == AF_INET)
+			{
+				NET_SendPacket(socket_fd, sizeof(QW_MASTER_QUERY), QW_MASTER_QUERY, &m->addr);
+				// A legacy reply can defer the regular poll while the extended reply is still missing.
+				m->next_extended_retry = m->next_query;
+			}
+		}
+		NET_SendPacket(socket_fd, sizeof(QW_MASTER_EXT_QUERY) - 1, QW_MASTER_EXT_QUERY, &m->addr);
 	}
 }
 
@@ -357,68 +381,123 @@ static void QRY_HeartbeatMasters(void)
 	}
 }
 
-qbool QRY_IsMasterReply(void)
-{
-	if (net_message.cursize < 6 || memcmp(net_message.data, "\xff\xff\xff\xff\x64\x0a", 6))
-		return false;
-
-	return true;
-}
-
 static void QRY_SV_Add(net_addr_t *addr);
 
-void SVC_QRY_ParseMasterReply(void)
+static qbool QRY_ParseMasterAddresses(const byte *packet, size_t remaining, qbool extended)
 {
-    int				i, c;
-	master_t		*m;
-	int				ret = net_message.cursize;
-	unsigned char	*answer = net_message.data; // not the smartest way, but why copy from one place to another...
+	static const char end_marker[] = "\\EOT\0\0"; // Allow up to three trailing zero bytes.
+	qbool has_address = false;
+
+	for (int index = 0; remaining; index++)
+	{
+		net_addr_t addr = {0};
+		qbool ipv6 = extended && *packet == '/';
+		size_t ip_size = ipv6 ? sizeof(addr.v6.sin6_addr) : sizeof(addr.v4.sin_addr);
+		size_t port_size = sizeof(addr.v4.sin_port);
+
+		if (extended)
+		{
+			if (remaining >= sizeof("\\EOT") - 1 && remaining <= sizeof(end_marker) &&
+			    !memcmp(packet, end_marker, remaining))
+				return true;
+			if (!ipv6 && *packet != '\\')
+				return false;
+			packet++;
+			remaining--;
+		}
+		if (remaining < ip_size + port_size)
+			return !extended;
+
+		if (ipv6)
+		{
+			addr.v6.sin6_family = AF_INET6;
+			memcpy(&addr.v6.sin6_addr, packet, ip_size);
+			memcpy(&addr.v6.sin6_port, packet + ip_size, port_size);
+		}
+		else
+		{
+			addr.v4.sin_family = AF_INET;
+			memcpy(&addr.v4.sin_addr, packet, ip_size);
+			memcpy(&addr.v4.sin_port, packet + ip_size, port_size);
+		}
+		packet += ip_size + port_size;
+		remaining -= ip_size + port_size;
+
+		if (developer->integer > 1)
+		{
+			char buf[NET_ADDRSTRLEN];
+			Sys_DPrintf("SERVER: %4d %s\n", index, NET_AdrToString(&addr, buf, sizeof(buf)));
+		}
+
+		if (!extended || NET_GetPort(&addr))
+		{
+			QRY_SV_Add(&addr);
+			has_address = true;
+		}
+	}
+	return !extended || has_address;
+}
+
+qbool QRY_IsExtendedMasterReply(const byte *packet, size_t length)
+{
+	return length >= sizeof(QW_MASTER_EXT_REPLY) - 1 &&
+	       !memcmp(packet, QW_MASTER_EXT_REPLY, sizeof(QW_MASTER_EXT_REPLY) - 1);
+}
+
+qbool QRY_HandleMasterReply(void)
+{
+	const byte *packet = net_message.data;
+	size_t length = net_message.cursize;
+	size_t header_size;
+	master_t *m;
+	qbool extended;
+	char buf[NET_ADDRSTRLEN];
+
+	if (QRY_IsExtendedMasterReply(packet, length))
+	{
+		extended = true;
+		header_size = sizeof(QW_MASTER_EXT_REPLY) - 1;
+	}
+	else if (net_from.sa.sa_family == AF_INET && length >= sizeof(QW_MASTER_REPLY) - 1 &&
+	         !memcmp(packet, QW_MASTER_REPLY, sizeof(QW_MASTER_REPLY) - 1))
+	{
+		extended = false;
+		header_size = sizeof(QW_MASTER_REPLY) - 1;
+	}
+	else
+		return false;
 
 	// A config change can arrive before QRY_Frame starts reloading filters.
-	if (!masters_query->integer || filters_reloading || masters_filter_servers->modified)
+	if (!masters_query->integer || filters_reloading || masters_filter_servers->modified || masters_list->modified)
 	{
 		Sys_DPrintf("master server reply ignored\n");
-		return;
+		return true;
 	}
-
-	Sys_DPrintf ("master server reply from %s:%d\n", inet_ntoa(net_from.v4.sin_addr), (int)ntohs(net_from.v4.sin_port));
 
 	m = QRY_Master_ByAddr(&net_from);
 	if (!m)
 	{
 		Sys_Printf("Reply from not registered master server\n");
-		return;
+		return true;
+	}
+
+	Sys_DPrintf("master server reply from %s (%d bytes)\n",
+	            NET_AdrToString(&net_from, buf, sizeof(buf)), net_message.cursize);
+	if (!QRY_ParseMasterAddresses(packet + header_size, length - header_size, extended))
+	{
+		Sys_DPrintf("incomplete or malformed extended master reply\n");
+		return true;
 	}
 
 	m->next_query = time(NULL) + QW_MASTER_QUERY_TIME;
-
-	Sys_DPrintf("master server returned %d bytes\n", ret);
-
-	for (c = 0, i = 6; i + 5 < ret; i += 6, c++)
-	{
-		net_addr_t addr = {0};
-		addr.v4.sin_family = AF_INET;
-		memcpy(&addr.v4.sin_addr, answer + i, sizeof(addr.v4.sin_addr));
-		memcpy(&addr.v4.sin_port, answer + i + 4, sizeof(addr.v4.sin_port));
-
-		if (developer->integer > 1)
-		{
-			char buf[] = "xxx.xxx.xxx.xxx:xxxxx";
-			Sys_DPrintf("SERVER: %4d %s\n", c, NET_AdrToString(&addr, buf, sizeof(buf)));
-		}
-
-		QRY_SV_Add(&addr);
-	}
+	if (extended)
+		m->next_extended_retry = 0;
+	return true;
 }
 
 //========================================
 
 static qbool QRY_FL_Filtered(net_addr_t *addr); // forward reference
-
-static int QRY_SV_Count(void)
-{
-	return sv_count;
-}
 
 // return server by pseudo index
 static server_t	*QRY_SV_ByIndex(int idx)
@@ -448,29 +527,31 @@ static server_t *QRY_SV_ByAddr(net_addr_t *addr)
 
 static void QRY_SV_Add(net_addr_t *addr)
 {
-	server_t			*sv;
+	server_t *sv = QRY_SV_ByAddr(addr);
+	int *count = &sv_count[addr->sa.sa_family == AF_INET6];
 
-	if (QRY_SV_Count() >= MAX_SERVERS)
-		return;
-
-	if (QRY_SV_ByAddr(addr))
-		return; // we already have such server on list
-
-	if (QRY_FL_Filtered(addr))
+	if (!sv)
 	{
-		char buf[] = "xxx.xxx.xxx.xxx:xxxxx";
-		Sys_DPrintf("filtered: %s\n", NET_AdrToString(addr, buf, sizeof(buf)));
-		return;
+		if (*count >= MAX_SERVERS_PER_FAMILY)
+			return;
+
+		if (QRY_FL_Filtered(addr))
+		{
+			char buf[NET_ADDRSTRLEN];
+			Sys_DPrintf("filtered: %s\n", NET_AdrToString(addr, buf, sizeof(buf)));
+			return;
+		}
+
+		sv = Sys_malloc(sizeof(*sv));
+		sv->addr = *addr;
+		sv->ping = 0xFFFF; // mark as unreachable
+		sv->last_seen_at = Sys_DoubleTime();
+		sv->next = servers;
+		servers = sv;
+		(*count)++;
 	}
-
-	sv_count++;
-
-	sv = Sys_malloc(sizeof(*sv));
-	sv->addr = *addr;
-	sv->ping = 0xFFFF; // mark as unreachable
-
-	sv->next = servers;
-	servers = sv;
+	else if (addr->sa.sa_family == AF_INET6 && net_socket6 == INVALID_SOCKET)
+		sv->last_seen_at = Sys_DoubleTime();
 }
 
 // free server data, perform unlink if requested
@@ -506,9 +587,13 @@ static void QRY_SV_free(server_t *sv, qbool unlink)
 	}
 
 	// free all data related to server
+	sv_count[sv->addr.sa.sa_family == AF_INET6]--;
 	Sys_free(sv);
+}
 
-	sv_count--;
+static qbool QRY_SV_ChallengeExpired(const server_t *sv, double current)
+{
+	return sv->challenge_deadline && current >= sv->challenge_deadline;
 }
 
 static void QRY_SV_PingServers(void)
@@ -518,6 +603,8 @@ static void QRY_SV_PingServers(void)
 
 	double			current = Sys_DoubleTime(); // we need double time for ping measurement
 	server_t		*sv;
+	int socket_fd;
+	double last_check;
 
 	// do not ping servers since we do not query masters
 	if (!masters_query->integer)
@@ -539,54 +626,107 @@ static void QRY_SV_PingServers(void)
 	if (!sv)
 		return; // hm, should not be the case...
 
-	// check for dead server
-	if (!sv->reply && sv->ping_sent_at - sv->ping_reply_at > QW_SERVER_DEAD_TIME)
+	if (QRY_SV_ChallengeExpired(sv, current))
 	{
-		Sys_DPrintf("dead -> %s:%d\n", inet_ntoa(sv->addr.v4.sin_addr), (int)ntohs(sv->addr.v4.sin_port));
+		sv->challenge_deadline = 0;
+		sv->qw_confirmed = false;
+		sv->reply = false;
+		sv->ping = 0xFFFF;
+	}
+
+	socket_fd = sv->addr.sa.sa_family == AF_INET6 ? net_socket6 : net_socket;
+	last_check = socket_fd == INVALID_SOCKET || !sv->qw_confirmed ? current : sv->ping_sent_at;
+
+	// check for dead server
+	if (!sv->reply && last_check - sv->last_seen_at > QW_SERVER_DEAD_TIME)
+	{
+		char buf[NET_ADDRSTRLEN];
+		Sys_DPrintf("dead -> %s\n", NET_AdrToString(&sv->addr, buf, sizeof(buf)));
 
 		QRY_SV_free(sv, true); // remove damn server, however master server may add it back...
 		idx--; // step back index
 		return;
 	}
 
-	if (sv->ping_sent_at && current - sv->ping_sent_at < QW_SERVER_MIN_PING_REQUEST_TIME)
-		return; // do not spam server
+	if (socket_fd == INVALID_SOCKET)
+		return;
 
-	sv->ping_sent_at = current; // remember when we sent ping
+	// Give a due protocol check this turn's probe without changing the RTT timer.
+	if (current >= sv->next_challenge_at)
+	{
+		sv->next_challenge_at = current + QW_SERVER_CHALLENGE_RETRY;
+		sv->challenge_deadline = current + QW_SERVER_CHALLENGE_TIMEOUT;
+		NET_SendPacket(socket_fd, sizeof(QW_SERVER_CHALLENGE_QUERY) - 1, QW_SERVER_CHALLENGE_QUERY, &sv->addr);
+		return;
+	}
+
+	if (!sv->qw_confirmed || (sv->ping_sent_at && current - sv->ping_sent_at < QW_SERVER_MIN_PING_REQUEST_TIME))
+		return;
+
+	sv->ping_sent_at = current;
 	sv->reply = false; // reset reply flag
 
-	NET_SendPacket(net_socket, sizeof(QW_SERVER_PING_QUERY)-1, QW_SERVER_PING_QUERY, &sv->addr);
-//	Sys_Printf("ping(%3d) -> %s:%d\n", idx, inet_ntoa(sv->addr.v4.sin_addr), (int)ntohs(sv->addr.v4.sin_port));
+	NET_SendPacket(socket_fd, sizeof(QW_SERVER_PING_QUERY) - 1, QW_SERVER_PING_QUERY, &sv->addr);
 }
 
-void QRY_SV_PingReply(void)
+qbool QRY_SV_ChallengeReply(void)
 {
-	server_t *sv = NULL;
+	const byte *first, *cursor, *end;
+	server_t *sv;
+	char buf[NET_ADDRSTRLEN];
+	double current;
+
+	if (!masters_query->integer || net_message.cursize < 6 || net_message.data[4] != S2C_CHALLENGE)
+		return false;
+
+	end = net_message.data + net_message.cursize;
+	first = net_message.data + 5;
+	if (*first == '-')
+		first++;
+	for (cursor = first; cursor < end && *cursor >= '0' && *cursor <= '9'; cursor++)
+		;
+	// The decimal challenge can end at the datagram boundary, at a newline,
+	// or at a NUL before the server's binary protocol extensions.
+	if (cursor == first || (cursor != end && *cursor != '\0' && (*cursor != '\n' || cursor + 1 != end)))
+		return false;
+
+	sv = QRY_SV_ByAddr(&net_from);
+	current = Sys_DoubleTime();
+	if (!sv || !sv->challenge_deadline || QRY_SV_ChallengeExpired(sv, current))
+		return false;
+
+	if (!sv->qw_confirmed)
+		sv->ping_sent_at = 0; // Measure the first RTT at the next opportunity.
+	sv->qw_confirmed = true;
+	sv->challenge_deadline = 0;
+	sv->next_challenge_at = current + QW_SERVER_CHALLENGE_INTERVAL;
+	sv->last_seen_at = current;
+	Sys_DPrintf("QuakeWorld server confirmed: %s\n", NET_AdrToString(&sv->addr, buf, sizeof(buf)));
+	return true;
+}
+
+qbool QRY_SV_PingReply(void)
+{
+	server_t *sv;
+	double current, ping;
 
 	// ignore server ping reply since we do not query masters and can't keep server list up2date
 	if (!masters_query->integer)
 	{
 		Sys_DPrintf("server reply ignored\n");
-		return;
+		return false;
 	}
 
 	sv = QRY_SV_ByAddr(&net_from);
+	if (!sv || !sv->qw_confirmed || !sv->ping_sent_at)
+		return false;
 
-	if (sv)
-	{
-		double current = Sys_DoubleTime();
-		double ping = current - sv->ping_sent_at;
-
-		sv->ping = (int)max(0, 1000.0 * ping);
-		sv->ping_reply_at = current;
-		sv->reply = true;
-
-//		Sys_Printf("ping <- %s:%d, %d\n", inet_ntoa(net_from.v4.sin_addr), (int)ntohs(net_from.v4.sin_port), sv->ping);
-	}
-	else
-	{
-//		Sys_Printf("ping <- %s:%d, not registered server\n", inet_ntoa(net_from.v4.sin_addr), (int)ntohs(net_from.v4.sin_port));
-	}
+	current = Sys_DoubleTime();
+	ping = current - sv->ping_sent_at;
+	sv->ping = (int)max(0, 1000.0 * ping);
+	sv->last_seen_at = current;
+	sv->reply = true;
+	return true;
 }
 
 void SVC_QRY_PingStatus(void)
@@ -606,6 +746,9 @@ void SVC_QRY_PingStatus(void)
 	{
 		for (sv = servers; sv; sv = sv->next)
 		{
+			if (sv->addr.sa.sa_family != AF_INET)
+				continue;
+
 			MSG_WriteLong(&buf, *(int *)&sv->addr.v4.sin_addr);
 			MSG_WriteShort(&buf, (short)ntohs(sv->addr.v4.sin_port));
 			MSG_WriteShort(&buf, (short)sv->ping);
@@ -628,10 +771,11 @@ void SVC_QRY_PingStatus(void)
 
 static qbool QRY_FL_Filtered(net_addr_t *addr)
 {
+	int family_index = addr->sa.sa_family == AF_INET6;
 	int i;
 
-	for (i = 0; i < filter_lookup.count; i++)
-		if (NET_CompareBaseAddress(addr, &server_filters[i]))
+	for (i = 0; i < filter_lookup[family_index].count; i++)
+		if (NET_CompareBaseAddress(addr, &server_filters[family_index][i]))
 			return true;
 
 	return false;
@@ -646,7 +790,7 @@ static void QRY_FL_RemoveServers(net_addr_t *addr)
 		next = sv->next;
 		if (NET_CompareBaseAddress(addr, &sv->addr))
 		{
-			char buf[] = "xxx.xxx.xxx.xxx:xxxxx";
+			char buf[NET_ADDRSTRLEN];
 			Sys_DPrintf("filtered: %s\n", NET_AdrToString(&sv->addr, buf, sizeof(buf)));
 			QRY_SV_free(sv, true);
 		}
@@ -655,13 +799,15 @@ static void QRY_FL_RemoveServers(net_addr_t *addr)
 
 static qbool QRY_FL_AddFilter(const char *filter, net_addr_t *addr)
 {
+	int family_index = addr->sa.sa_family == AF_INET6;
+
 	if (QRY_FL_Filtered(addr))
 	{
 		Sys_Printf("failed to add server filter: %s - already added!\n", filter);
 		return false;
 	}
 
-	server_filters[filter_lookup.count] = *addr;
+	server_filters[family_index][filter_lookup[family_index].count] = *addr;
 	QRY_FL_RemoveServers(addr);
 	Sys_Printf("server filter added: %s\n", filter);
 	return true;
@@ -672,7 +818,8 @@ static void QRY_FL_Update(void)
 {
 	if (masters_filter_servers->modified)
 	{
-		QRY_ResetLookup(&filter_lookup);
+		for (int i = 0; i < 2; i++)
+			QRY_ResetLookup(&filter_lookup[i]);
 		masters_filter_servers->modified = false;
 		filters_reloading = true;
 	}
@@ -680,8 +827,14 @@ static void QRY_FL_Update(void)
 	if (!filters_reloading)
 		return;
 
-	QRY_LookupNames(&filter_lookup, MAX_SV_FILTERS, 0, QRY_FL_AddFilter);
-	filters_reloading = filter_lookup.next || filter_lookup.pending;
+	filters_reloading = false;
+	for (int i = 0; i < 2; i++)
+	{
+		qry_lookup_t *list = &filter_lookup[i];
+		QRY_LookupNames(list, MAX_SV_FILTERS_PER_FAMILY, 0, QRY_FL_AddFilter);
+		if (list->next || list->pending)
+			filters_reloading = true;
+	}
 }
 
 //==============================================
@@ -690,16 +843,21 @@ static void QRY_Cmd_SvList_f(void)
 {
 	server_t	*sv;
 	int idx;
-	char ipport[] = "xxx.xxx.xxx.xxx:xxxxx";
+	double current = Sys_DoubleTime();
+	const int address_width = sizeof("xxx.xxx.xxx.xxx:xxxxx") - 1;
+	char ipport[NET_ADDRSTRLEN];
 
 	Sys_Printf("=== server list ===\n");
-	Sys_Printf("### %-*s ping\n", sizeof(ipport)-1, "address");
+	Sys_Printf("### %-*s ping\n", address_width, "address");
 	Sys_Printf("--------------------------------------\n");
 
-	for (idx = 1, sv = servers; sv; sv = sv->next, idx++)
+	for (idx = 1, sv = servers; sv; sv = sv->next)
 	{
+		if (!sv->qw_confirmed || QRY_SV_ChallengeExpired(sv, current))
+			continue;
 		Sys_Printf("%3d %-*s %d\n",
-			idx, sizeof(ipport)-1, NET_AdrToString(&sv->addr, ipport, sizeof(ipport)), (int)sv->ping);
+			idx, address_width, NET_AdrToString(&sv->addr, ipport, sizeof(ipport)), (int)sv->ping);
+		idx++;
 	}
 
 	Sys_Printf("--------------------------------------\n");
@@ -727,7 +885,7 @@ void QRY_Init(void)
 	masters_filter_servers = Cvar_Get("masters_filter_servers",	QW_DEFAULT_SV_FILTER, 0);
 
 	master_lookup.source = master6_lookup.source = masters_list;
-	filter_lookup.source = masters_filter_servers;
+	filter_lookup[0].source = filter_lookup[1].source = masters_filter_servers;
 
 	Cmd_AddCommand("svlist", QRY_Cmd_SvList_f);
 	Cmd_AddCommand("heartbeat", QRY_Cmd_Heartbeat_f);
