@@ -484,13 +484,14 @@ void				Info_SetValueForKeyEx (char *s, const char *key, const char *value, unsi
 
 #define MAX_MASTERS 8
 #define MAX_MASTER_ADDRESSES (2 * MAX_MASTERS) // one slot per family for each master
-#define MAX_SV_FILTERS 16
+#define MAX_SV_FILTERS_PER_FAMILY 16
+#define MAX_SV_FILTERS (2 * MAX_SV_FILTERS_PER_FAMILY)
 
 void				QRY_Init(void);
 void				QRY_Frame(void);
-void				QRY_SV_PingReply();
-qbool				QRY_IsMasterReply(void);
-void				SVC_QRY_ParseMasterReply(void);
+qbool				QRY_SV_PingReply(void);
+qbool				QRY_IsExtendedMasterReply(const byte *packet, size_t length);
+qbool				QRY_HandleMasterReply(void);
 void				SVC_QRY_PingStatus(void);
 
 //
