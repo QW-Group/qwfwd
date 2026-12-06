@@ -382,19 +382,20 @@ double Sys_DoubleTime (void)
 
 double Sys_DoubleTime (void)
 {
-	struct timeval tp;
-	struct timezone tzp;
-	static int		secbase;
+	struct timespec now;
+	static struct timespec start;
+	static qbool started;
 
-	gettimeofday(&tp, &tzp);
+	if (clock_gettime(CLOCK_MONOTONIC, &now) != 0)
+		Sys_Error("clock_gettime(CLOCK_MONOTONIC) failed: %s", strerror(errno));
 
-	if (!secbase)
+	if (!started)
 	{
-		secbase = tp.tv_sec;
-		return tp.tv_usec/1000000.0;
+		start = now;
+		started = true;
 	}
 
-	return (tp.tv_sec - secbase) + tp.tv_usec/1000000.0;
+	return (now.tv_sec - start.tv_sec) + (now.tv_nsec - start.tv_nsec) / 1000000000.0;
 }
 
 #endif

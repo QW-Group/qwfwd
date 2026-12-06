@@ -3,7 +3,7 @@
 #include <ares.h>
 #include <stdatomic.h>
 
-#define MAX_DNS_REQUESTS (MAX_PRX_DNS_REQUESTS + MAX_MASTERS + MAX_SV_FILTERS)
+#define MAX_DNS_REQUESTS (MAX_PRX_DNS_REQUESTS + MAX_MASTER_ADDRESSES + MAX_SV_FILTERS)
 #define DNS_PENDING (-1)
 
 typedef struct
@@ -13,7 +13,7 @@ typedef struct
 	net_dns_callback_t callback;
 	void *arg;
 	atomic_int status;
-	struct in_addr address;
+	net_addr_t address;
 } dns_request_t;
 
 static ares_channel_t *dns_channel;
@@ -42,9 +42,22 @@ static void NET_DNS_Reply(void *arg, int status, int timeouts, struct ares_addri
 
 	if (status == ARES_SUCCESS)
 	{
-		if (result && result->nodes && result->nodes->ai_family == AF_INET)
-			request->address = ((struct sockaddr_in *)result->nodes->ai_addr)->sin_addr;
-		else
+		const struct ares_addrinfo_node *node;
+		request->address = (net_addr_t){0};
+		for (node = result ? result->nodes : NULL; node; node = node->ai_next)
+		{
+			net_addr_t address;
+			NET_CopyAddress(&address, node->ai_addr, node->ai_addrlen);
+			// Keep IPv4 preferred for hosts with both families.
+			if (address.sa.sa_family == AF_INET)
+			{
+				request->address = address;
+				break;
+			}
+			if (address.sa.sa_family == AF_INET6 && request->address.sa.sa_family == AF_UNSPEC)
+				request->address = address;
+		}
+		if (request->address.sa.sa_family == AF_UNSPEC)
 			status = ARES_ENODATA;
 	}
 	ares_freeaddrinfo(result);
@@ -53,7 +66,7 @@ static void NET_DNS_Reply(void *arg, int status, int timeouts, struct ares_addri
 	atomic_store_explicit(&request->status, status, memory_order_release);
 }
 
-qbool NET_DNS_Resolve(const char *host, net_dns_callback_t callback, void *arg)
+qbool NET_DNS_Resolve(const char *host, int family, net_dns_callback_t callback, void *arg)
 {
 	struct ares_addrinfo_hints hints = {0};
 	int i;
@@ -70,7 +83,7 @@ qbool NET_DNS_Resolve(const char *host, net_dns_callback_t callback, void *arg)
 		request->callback = callback;
 		request->arg = arg;
 		atomic_store_explicit(&request->status, DNS_PENDING, memory_order_relaxed);
-		hints.ai_family = AF_INET;
+		hints.ai_family = family;
 		hints.ai_flags = ARES_AI_NOSORT;
 		ares_getaddrinfo(dns_channel, host, NULL, &hints, NET_DNS_Reply, request);
 		return true;
@@ -88,7 +101,7 @@ void NET_DNS_Frame(void)
 		dns_request_t *request = &dns_requests[i];
 		net_dns_callback_t callback = request->callback;
 		int status;
-		struct in_addr address;
+		net_addr_t address;
 
 		if (!callback)
 			continue;

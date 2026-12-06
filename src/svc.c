@@ -3,6 +3,7 @@
 */
 
 #include "qwfwd.h"
+#include <stdint.h>
 
 /*
 =================
@@ -23,7 +24,7 @@ challenge, they must give a valid IP address.
 
 typedef struct
 {
-	struct sockaddr_in		adr;
+	net_addr_t		adr;
 	int						challenge;
 	time_t					time;
 	protocol_t				proto;
@@ -32,7 +33,7 @@ typedef struct
 static challenge_t		challenges[MAX_CHALLENGES];	// to prevent invalid IPs from connecting
 
 // find challenge for address if any
-static unsigned int FindChallengeForAddr(struct sockaddr_in *addr)
+static unsigned int FindChallengeForAddr(const net_addr_t *addr)
 {
 	unsigned int i;
 
@@ -93,7 +94,7 @@ static void SVC_GetChallenge ( protocol_t proto )
 	{
 		// overwrite the oldest
 		i = oldest;
-		challenges[i].challenge = (rand() << 16) ^ rand();
+		challenges[i].challenge = (int32_t)(((uint32_t)rand() << 16) ^ (uint32_t)rand());
 		challenges[i].adr		= net_from;
 		challenges[i].time		= time(NULL);
 	}
@@ -186,7 +187,7 @@ static qbool CheckUserinfo( char *userinfobuf, unsigned int bufsize, char *useri
 
 typedef struct
 {
-	struct sockaddr_in from;
+	net_addr_t from;
 	int socket, port, qport, challenge;
 	protocol_t proto;
 	char host[MAX_PRX_HOST];
@@ -196,7 +197,7 @@ typedef struct
 typedef struct connect_lookup
 {
 	struct connect_lookup *next;
-	struct sockaddr_in owner;
+	net_addr_t owner;
 	char host[];
 } connect_lookup_t;
 
@@ -210,18 +211,17 @@ typedef struct pending_connect
 static pending_connect_t *pending_connects;
 static connect_lookup_t *connect_lookups;
 
-static void SVC_FinishConnect(connect_request_t *request, struct in_addr address)
+static void SVC_FinishConnect(connect_request_t *request, const net_addr_t *address)
 {
-	struct sockaddr_in to = {0};
+	net_addr_t to = *address;
+	char text[NET_ADDRSTRLEN];
 	peer_t *p;
 
-	to.sin_family = AF_INET;
-	to.sin_addr = address;
-	to.sin_port = htons((unsigned short)request->port);
-	p = FWD_peer_new(&to, &request->from, request->userinfo, request->qport, request->proto);
+	NET_SetPort(&to, request->port);
+	p = FWD_peer_new(&to, &request->from, request->socket, request->userinfo, request->qport, request->proto);
 
-	Sys_DPrintf("peer %s:%d %s\n", inet_ntoa(request->from.sin_addr),
-		(int)ntohs(request->from.sin_port), p ? "added or reused" : "was not added");
+	Sys_DPrintf("peer %s %s\n", NET_AdrToString(&request->from, text, sizeof(text)),
+		    p ? "added or reused" : "was not added");
 	if (!p)
 		return;
 
@@ -274,7 +274,7 @@ static qbool SVC_ProxyFull(connect_request_t *request)
 {
 	char message[MAX_INFO_STRING + 32];
 
-	if (FWD_peers_count() < maxclients->integer)
+	if (!FWD_peers_full())
 		return false;
 
 	snprintf(message, sizeof(message), "proxy@%s is full\n", hostname->string);
@@ -316,13 +316,13 @@ void SVC_CancelConnectForRoute(peer_t *p)
 			continue;
 
 		if (request->proto == p->proto && request->qport == p->qport &&
-			SVC_SameRoute(request, p->prx_host, ntohs(p->to.sin_port), p->userinfo))
+			SVC_SameRoute(request, p->prx_host, NET_GetPort(&p->to), p->userinfo))
 			SVC_RemovePendingConnect(link);
 		return;
 	}
 }
 
-static void SVC_ConnectResolved(const struct in_addr *address, void *arg);
+static void SVC_ConnectResolved(const net_addr_t *address, void *arg);
 
 static connect_lookup_t *SVC_LookupConnectHost(connect_request_t *request)
 {
@@ -354,7 +354,7 @@ static connect_lookup_t *SVC_LookupConnectHost(connect_request_t *request)
 	lookup = Sys_malloc(sizeof(*lookup) + strlen(request->host) + 1);
 	lookup->owner = request->from;
 	strcpy(lookup->host, request->host);
-	if (!NET_DNS_Resolve(lookup->host, SVC_ConnectResolved, lookup))
+	if (!NET_DNS_Resolve(lookup->host, AF_UNSPEC, SVC_ConnectResolved, lookup))
 	{
 		SVC_ConnectError(request, "Proxy DNS queue is full");
 		Sys_free(lookup);
@@ -366,7 +366,7 @@ static connect_lookup_t *SVC_LookupConnectHost(connect_request_t *request)
 	return lookup;
 }
 
-static qbool SVC_CompleteConnect(pending_connect_t *pending, const struct in_addr *address)
+static qbool SVC_CompleteConnect(pending_connect_t *pending, const net_addr_t *address)
 {
 	connect_request_t *request = &pending->request;
 	unsigned int i = FindChallengeForAddr(&request->from);
@@ -389,7 +389,7 @@ static qbool SVC_CompleteConnect(pending_connect_t *pending, const struct in_add
 	else if (address)
 	{
 		if (FWD_peer_by_addr(&request->from) || !SVC_ProxyFull(request))
-			SVC_FinishConnect(request, *address);
+			SVC_FinishConnect(request, address);
 	}
 	else
 	{
@@ -401,7 +401,7 @@ static qbool SVC_CompleteConnect(pending_connect_t *pending, const struct in_add
 	return true;
 }
 
-static void SVC_ConnectResolved(const struct in_addr *address, void *arg)
+static void SVC_ConnectResolved(const net_addr_t *address, void *arg)
 {
 	connect_lookup_t *lookup = arg, **lookup_link = &connect_lookups;
 	pending_connect_t **link = &pending_connects, *pending;
@@ -424,10 +424,9 @@ static void SVC_ConnectResolved(const struct in_addr *address, void *arg)
 	Sys_free(lookup);
 }
 
-static void SVC_StartConnect(connect_request_t *request)
+static void SVC_StartConnect(connect_request_t *request, const net_addr_t *address)
 {
 	pending_connect_t **link = &pending_connects, *pending;
-	struct in_addr address;
 	peer_t *p;
 	qbool same_pending_route;
 	int count = 0, count_for_ip = 0;
@@ -452,7 +451,7 @@ static void SVC_StartConnect(connect_request_t *request)
 		return;
 	}
 
-	if (NET_ParseIPv4(request->host, &address))
+	if (address->sa.sa_family != AF_UNSPEC)
 	{
 		if (pending)
 			SVC_RemovePendingConnect(link);
@@ -503,14 +502,33 @@ static void SVC_StartConnect(connect_request_t *request)
 		time(&p->last);
 		p->connect_pending = !(p->proto == pr_q3 && request->proto == pr_q3 &&
 			p->qport == request->qport &&
-			SVC_SameRoute(request, p->prx_host, ntohs(p->to.sin_port), p->userinfo));
+			SVC_SameRoute(request, p->prx_host, NET_GetPort(&p->to), p->userinfo));
 	}
+}
+
+static int SVC_ParseTarget(char *host, int default_port, net_addr_t *address)
+{
+	const char *port;
+	unsigned long number;
+
+	if (!NET_SplitHostPort(host, &port))
+		return 0;
+	if (!NET_ParseNumericAddress(host, address) && strchr(host, ':'))
+		return 0;
+	if (!port)
+		return default_port;
+	if (!*port || strspn(port, "0123456789") != strlen(port))
+		return 0;
+
+	number = strtoul(port, NULL, 10);
+	return number <= 65535 ? (int)number : 0;
 }
 
 static void SVC_DirectConnect (void)
 {
 	unsigned int i = FindChallengeForAddr(&net_from);
 	connect_request_t request = {0};
+	net_addr_t target = {0};
 	char *userinfo = request.userinfo, *prx = request.host, *at;
 	int qport, port, challenge;
 	protocol_t proto;
@@ -587,33 +605,23 @@ static void SVC_DirectConnect (void)
 		Info_RemoveKey(userinfo, QWFWD_PRX_KEY);
 	}
 
-	// guess port
-	if ((at = strchr(prx, ':')))
+	request.from = net_from;
+	request.socket = net_from_socket;
+	request.proto = proto;
+	port = SVC_ParseTarget(prx, proto == pr_qw ? 27500 : 27960, &target);
+	if (!port)
 	{
-		at[0] = 0; // truncate port from proxy name
-		port = atoi(at + 1);
-	}
-	else
-	{
-		port = ( proto == pr_qw ) ? 27500 : 27960;
-	}
-
-	if (port < 1)
-	{
-		Netchan_OutOfBandPrint (net_from_socket, &net_from, "%c\nport number in " QWFWD_PRX_KEY " userinfo key is invalid\n", A2C_PRINT);
-		return; // something wrong with port
+		SVC_ConnectError(&request, "Invalid address in " QWFWD_PRX_KEY " userinfo key");
+		return;
 	}
 
 	// put some identifier in userinfo so server/proxy can detect that client use qwfwd.
 	Info_SetValueForStarKey(userinfo, "*qwfwd", QWFWD_VERSION_SHORT, sizeof(request.userinfo));
 
-	request.from = net_from;
-	request.socket = net_from_socket;
-	request.proto = proto;
 	request.port = port;
 	request.qport = qport;
 	request.challenge = challenge;
-	SVC_StartConnect(&request);
+	SVC_StartConnect(&request, &target);
 }
 
 /*
@@ -713,11 +721,7 @@ qbool SV_ConnectionlessPacket(void)
 
 	MSG_BeginReading ();
 
-	if (QRY_IsMasterReply())
-	{
-		SVC_QRY_ParseMasterReply();
-	}
-	else
+	if (!QRY_HandleMasterReply() && !QRY_SV_ChallengeReply())
 	{
 		MSG_ReadLong ();		// skip the -1 marker
 
@@ -737,7 +741,7 @@ qbool SV_ConnectionlessPacket(void)
 			}
 		}
 
-//		Sys_Printf ("SV connectionless packet from %s:\n%s\n", inet_ntoa(net_from.sin_addr), s);
+//		Sys_Printf ("SV connectionless packet from %s:\n%s\n", inet_ntoa(net_from.v4.sin_addr), s);
 
 		Cmd_TokenizeString (s);
 

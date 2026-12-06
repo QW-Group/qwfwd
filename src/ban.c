@@ -13,7 +13,8 @@ You can add or remove addresses from the filter list with:
 addip <ip>
 removeip <ip>
 
-The ip address is specified in dot format, and any unspecified digits will match any value, so you can specify an entire class C network with "addip 192.246.40".
+IPv4 uses the legacy dotted wildcard format, for example "addip 192.246.40".
+IPv6 bans match a single address on any interface.
 
 Removeip will only remove an address specified exactly the same way.  You cannot addip a subnet, then removeip a single host.
 
@@ -47,6 +48,8 @@ typedef struct
 {
 	unsigned	mask;
 	unsigned	compare;
+	struct in6_addr ipv6;
+	qbool is_ipv6;
 //	int			level;
 	double		time; // for ban expiration
 	ipfiltertype_t type;
@@ -63,29 +66,56 @@ static int			numipfilters;
 SV_FilterPacket
 =================
 */
-qbool SV_IsBanned (struct sockaddr_in *addr)
+qbool SV_IsBanned (const net_addr_t *addr)
 {
-	int				i;
-	unsigned int	in;
-
-	in = addr->sin_addr.s_addr;
-
-	for (i=0 ; i<numipfilters ; i++)
+	for (int i = 0; i < numipfilters; i++)
 	{
-		if ( ipfilters[i].type == ipft_ban && (in & ipfilters[i].mask) == ipfilters[i].compare )
+		const ipfilter_t *filter = &ipfilters[i];
+		qbool matches;
+		if (filter->is_ipv6)
+			matches = addr->sa.sa_family == AF_INET6 &&
+				!memcmp(&addr->v6.sin6_addr, &filter->ipv6, sizeof(filter->ipv6));
+		else
+			matches = addr->sa.sa_family == AF_INET &&
+				(addr->v4.sin_addr.s_addr & filter->mask) == filter->compare;
+
+		if (filter->type == ipft_ban && matches)
 		{
 			if (developer->integer > 1)
-				Sys_DPrintf("banned %s:%d\n", inet_ntoa(addr->sin_addr), (int)ntohs(addr->sin_port));
-
-//			return (int)filterban.value;
+			{
+				char text[NET_ADDRSTRLEN];
+				Sys_DPrintf("banned %s\n", NET_AdrToString(addr, text, sizeof(text)));
+			}
 			return true;
 		}
 	}
-
-//	return !(int)filterban.value;
 	return false;
 }
 
+static qbool SV_SameFilter(const ipfilter_t *a, const ipfilter_t *b)
+{
+	if (a->is_ipv6 != b->is_ipv6)
+		return false;
+	if (a->is_ipv6)
+		return !memcmp(&a->ipv6, &b->ipv6, sizeof(a->ipv6));
+	return a->mask == b->mask && a->compare == b->compare;
+}
+
+static const char *SV_FilterString(const ipfilter_t *filter, char *text, size_t size)
+{
+	net_addr_t address = {0};
+	if (filter->is_ipv6)
+	{
+		address.v6.sin6_family = AF_INET6;
+		address.v6.sin6_addr = filter->ipv6;
+	}
+	else
+	{
+		address.v4.sin_family = AF_INET;
+		address.v4.sin_addr.s_addr = filter->compare;
+	}
+	return NET_BaseAdrToString(&address, text, size);
+}
 
 /*
 =================
@@ -98,6 +128,17 @@ static qbool StringToFilter (char *s, ipfilter_t *f)
 	int		i, j;
 	unsigned char	b[4];
 	unsigned char	m[4];
+
+	*f = (ipfilter_t){0};
+	if (strchr(s, ':'))
+	{
+		net_addr_t address;
+		if (!NET_ParseNumericAddress(s, &address) || address.sa.sa_family != AF_INET6)
+			return false;
+		f->is_ipv6 = true;
+		f->ipv6 = address.v6.sin6_addr;
+		return true;
+	}
 
 	for (i=0 ; i<4 ; i++)
 	{
@@ -116,6 +157,8 @@ static qbool StringToFilter (char *s, ipfilter_t *f)
 		j = 0;
 		while (*s >= '0' && *s <= '9')
 		{
+			if (j == sizeof(num) - 1)
+				return false;
 			num[j++] = *s++;
 		}
 		num[j] = 0;
@@ -128,8 +171,8 @@ static qbool StringToFilter (char *s, ipfilter_t *f)
 		s++;
 	}
 
-	f->mask = *(unsigned *)m;
-	f->compare = *(unsigned *)b;
+	memcpy(&f->mask, m, sizeof(m));
+	memcpy(&f->compare, b, sizeof(b));
 
 	return true;
 }
@@ -148,7 +191,7 @@ static void SV_AddIP_f (void)
 	ipfilter_t f;
 	ipfiltertype_t ipft = ipft_ban; // default is ban
 
-	if (!StringToFilter (Cmd_Argv(1), &f) || f.compare == 0)
+	if (!StringToFilter (Cmd_Argv(1), &f) || (!f.is_ipv6 && f.compare == 0))
 	{
 		Sys_Printf("Bad filter address: %s\n", Cmd_Argv(1));
 		return;
@@ -179,7 +222,7 @@ static void SV_AddIP_f (void)
 	f.type = ipft;
 
 	for (i=0 ; i<numipfilters ; i++)
-		if (ipfilters[i].compare == 0xffffffff || (ipfilters[i].mask == f.mask && ipfilters[i].compare == f.compare))
+		if ((!ipfilters[i].is_ipv6 && ipfilters[i].compare == 0xffffffff) || SV_SameFilter(&ipfilters[i], &f))
 			break;		// free spot
 
 	if (i == numipfilters)
@@ -213,7 +256,7 @@ static void SV_RemoveIP_f (void)
 
 	for (i=0 ; i<numipfilters ; i++)
 	{
-		if (ipfilters[i].mask == f.mask && ipfilters[i].compare == f.compare)
+		if (SV_SameFilter(&ipfilters[i], &f))
 		{
 			for (j=i+1 ; j<numipfilters ; j++)
 				ipfilters[j-1] = ipfilters[j];
@@ -235,13 +278,12 @@ static void SV_ListIP_f (void)
 {
 	time_t	long_time = time(NULL);
 	int		i;
-	unsigned char	b[4];
+	char address[NET_ADDRSTRLEN];
 
 	Sys_Printf("Filter list:\n");
 	for (i=0 ; i<numipfilters ; i++)
 	{
-		*(unsigned *)b = ipfilters[i].compare;
-		Sys_Printf("%3i.%3i.%3i.%3i | ", b[0], b[1], b[2], b[3]);
+		Sys_Printf("%15s | ", SV_FilterString(&ipfilters[i], address, sizeof(address)));
 		switch((int)ipfilters[i].type)
 		{
 			case ipft_ban:  Sys_Printf(" ban"); break;
@@ -264,7 +306,7 @@ static void SV_WriteIP_f (void)
 {
 	FILE	*f;
 	char	name[1024], *s;
-	unsigned char	b[4];
+	char address[NET_ADDRSTRLEN];
 	int		i;
 
 	snprintf (name, sizeof(name), "%s", LISTIP_NAME);
@@ -284,8 +326,7 @@ static void SV_WriteIP_f (void)
 		if(ipfilters[i].type != ipft_safe)
 			continue;
 
-		*(unsigned *)b = ipfilters[i].compare;
-		fprintf (f, "addip %i.%i.%i.%i safe %.0f\n", b[0], b[1], b[2], b[3], ipfilters[i].time);
+		fprintf(f, "addip %s safe %.0f\n", SV_FilterString(&ipfilters[i], address, sizeof(address)), ipfilters[i].time);
 	}
 
 	for (i=0 ; i<numipfilters ; i++)
@@ -299,8 +340,7 @@ static void SV_WriteIP_f (void)
 			case ipft_safe: s = "safe"; break;
 			default: s = "unkn"; break;
 		}
-		*(unsigned *)b = ipfilters[i].compare;
-		fprintf (f, "addip %i.%i.%i.%i %s %.0f\n", b[0], b[1], b[2], b[3], s, ipfilters[i].time);
+		fprintf(f, "addip %s %s %.0f\n", SV_FilterString(&ipfilters[i], address, sizeof(address)), s, ipfilters[i].time);
 	}
 
 	fclose (f);
@@ -310,15 +350,14 @@ static void Do_BanList(ipfiltertype_t ipft)
 {
 	time_t	long_time = time(NULL);
 	int		i;
-	unsigned char	b[4];
+	char address[NET_ADDRSTRLEN];
 
 	for (i=0 ; i<numipfilters ; i++)
 	{
 		if (ipfilters[i].type != ipft)
 			continue;
 
-		*(unsigned *)b = ipfilters[i].compare;
-		Sys_Printf("%3i|%3i.%3i.%3i.%3i", i, b[0], b[1], b[2], b[3]);
+		Sys_Printf("%3i|%15s", i, SV_FilterString(&ipfilters[i], address, sizeof(address)));
 		switch((int)ipfilters[i].type)
 		{
 			case ipft_ban:  Sys_Printf("| ban"); break;
@@ -378,11 +417,11 @@ static qbool SV_CanAddBan (ipfilter_t *f)
 {
 	int i;
 
-	if (f->compare == 0)
+	if (!f->is_ipv6 && f->compare == 0)
 		return false;
 
 	for (i=0 ; i<numipfilters ; i++)
-		if (ipfilters[i].mask == f->mask && ipfilters[i].compare == f->compare && ipfilters[i].type == ipft_safe)
+		if (SV_SameFilter(&ipfilters[i], f) && ipfilters[i].type == ipft_safe)
 			return false; // can't add filter f because present "safe" filter
 
 	return true;
@@ -398,7 +437,7 @@ static void SV_RemoveBansIPFilter (int i)
 
 static void SV_Cmd_Banip_f(void)
 {
-	unsigned char	b[4];
+	char address[NET_ADDRSTRLEN];
 	double		d;
 	int			c, t;
 	ipfilter_t  f;
@@ -444,17 +483,17 @@ static void SV_Cmd_Banip_f(void)
 		return;
 	}
 
-	*(unsigned *)b = f.compare;
-	Sys_Printf("%3i.%3i.%3i.%3i was banned for %d%s\n", b[0], b[1], b[2], b[3], t, arg2c);
+	SV_FilterString(&f, address, sizeof(address));
+	Sys_Printf("%s was banned for %d%s\n", address, t, arg2c);
 
-	snprintf(tmp_str, sizeof(tmp_str), "addip %i.%i.%i.%i ban %s%.0lf\n", b[0], b[1], b[2], b[3], d ? "+" : "", d);
+	snprintf(tmp_str, sizeof(tmp_str), "addip %s ban %s%.0lf\n", address, d ? "+" : "", d);
 	Cbuf_AddText(tmp_str);
 	Cbuf_AddText("writeip\n");
 }
 
 static void SV_Cmd_Banremove_f(void)
 {
-	unsigned char	b[4];
+	char address[NET_ADDRSTRLEN];
 	int		id;
 
 	if (Cmd_Argc () < 2)
@@ -478,8 +517,7 @@ static void SV_Cmd_Banremove_f(void)
 		return;
 	}
 
-	*(unsigned *)b = ipfilters[id].compare;
-	Sys_Printf("%3i.%3i.%3i.%3i was unbanned\n", b[0], b[1], b[2], b[3]);
+	Sys_Printf("%s was unbanned\n", SV_FilterString(&ipfilters[id], address, sizeof(address)));
 
 	SV_RemoveBansIPFilter (id);
 	Cbuf_AddText("writeip\n");

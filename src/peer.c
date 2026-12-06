@@ -54,7 +54,7 @@ cvar_t *sv_pathprobe_enable;
 cvar_t *sv_pathprobe_count;
 cvar_t *sv_pathprobe_delay;
 
-peer_t	*FWD_peer_by_addr(struct sockaddr_in *from)
+peer_t	*FWD_peer_by_addr(const net_addr_t *from)
 {
 	peer_t *p;
 
@@ -78,11 +78,13 @@ static int parse_color(const char *userinfo, const char *key)
 	return (color < 0) ? 0 : ((color > 16) ? 16 : color);
 }
 
-peer_t	*FWD_peer_new(struct sockaddr_in *to, struct sockaddr_in *from, const char *userinfo, int qport, protocol_t proto)
+peer_t	*FWD_peer_new(const net_addr_t *to, const net_addr_t *from, int client_socket, const char *userinfo, int qport, protocol_t proto)
 {
 	peer_t *p;
 	int s = INVALID_SOCKET;
 	qbool new_peer = false;
+	qbool family_changed;
+	int family = to->sa.sa_family;
 
 	if (!SV_IsWhitelisted(to))
 		return NULL;
@@ -92,27 +94,39 @@ peer_t	*FWD_peer_new(struct sockaddr_in *to, struct sockaddr_in *from, const cha
 		return NULL;
 
 	// we probably already have such peer, reuse it then
-	p = FWD_peer_by_addr( from );
+	p = FWD_peer_by_addr(from);
+	family_changed = p && p->to.sa.sa_family != family;
 
 	// next check for NEW peer only
 	if ( !p )
 	{
 		new_peer = true; // it will be new peer
 
-		if (FWD_peers_count() >= maxclients->integer)
+		if (FWD_peers_full())
 			return NULL; // we already full!
 
 		// NOTE: socket allocated here! Do not forget free it!!!
-		if ((s = NET_UDP_OpenSocket(NULL, 0, false)) == INVALID_SOCKET)
+		if ((s = NET_UDP_OpenSocket(family, NULL)) == INVALID_SOCKET)
 			return NULL; // out of sockets?
 
 		p = Sys_malloc(sizeof(*p)); // alloc peer if needed
 	}
-	else if (p->proto == pr_q3 && proto == pr_q3 && p->ps == ps_challenge && p->qport != qport)
+	else if (family_changed || (p->proto == pr_q3 && proto == pr_q3 && p->ps == ps_challenge && p->qport != qport))
 	{
-		// A Q3 connectResponse has no qport. Give the new handshake its own UDP port.
-		if ((s = NET_UDP_OpenSocket(NULL, 0, true)) == INVALID_SOCKET)
+		net_addr_t local = {0};
+		int i;
+
+		// A family change requires a new socket. A new Q3 handshake needs its own port.
+		local.sa.sa_family = family;
+		if ((s = NET_UDP_OpenSocket(family, &local)) == INVALID_SOCKET)
 			return NULL;
+		// Probe sockets belong to the old destination and may include p->s.
+		for (i = 0; i < p->num_probes; i++) {
+			if (p->probes[i].s != INVALID_SOCKET && p->probes[i].s != p->s)
+				closesocket(p->probes[i].s);
+			p->probes[i].s = INVALID_SOCKET;
+		}
+		p->num_probes = 0;
 		closesocket(p->s);
 		p->connect = 0;
 	}
@@ -121,7 +135,8 @@ peer_t	*FWD_peer_new(struct sockaddr_in *to, struct sockaddr_in *from, const cha
 		p->s = s;
 	p->from		= *from;
 	p->to		= *to;
-	p->ps		= ( !new_peer && (proto == pr_q3 || p->ps == ps_pingprobe) ) ? p->ps : ps_challenge; // do not reset state for q3 or ongoing probes in case of peer reusing
+	p->client_socket = client_socket;
+	p->ps		= (!new_peer && !family_changed && (proto == pr_q3 || p->ps == ps_pingprobe)) ? p->ps : ps_challenge; // do not reset state for q3 or ongoing probes in case of peer reusing
 	p->qport	= qport;
 	p->proto	= proto;
 	strlcpy(p->userinfo, userinfo, sizeof(p->userinfo));
@@ -223,7 +238,8 @@ static void FWD_check_timeout(void)
 
 		if (cur_time - p->last >= 15)
 		{
-			Sys_DPrintf("peer %s:%d timed out\n", inet_ntoa(p->from.sin_addr), (int)ntohs(p->from.sin_port));
+			char address[NET_ADDRSTRLEN];
+			Sys_DPrintf("peer %s timed out\n", NET_AdrToString(&p->from, address, sizeof(address)));
 			p->ps = ps_drop;
 		}
 		else if (!p->connect_pending && (p->ps == ps_challenge || p->ps == ps_connecting) &&
@@ -246,7 +262,8 @@ static void FWD_check_drop(void)
 		if (p->ps != ps_drop)
 			continue;
 
-		Sys_DPrintf("peer %s:%d dropped\n", inet_ntoa(p->from.sin_addr), (int)ntohs(p->from.sin_port));
+		char address[NET_ADDRSTRLEN];
+		Sys_DPrintf("peer %s dropped\n", NET_AdrToString(&p->from, address, sizeof(address)));
 		FWD_peer_free(p, true); // NOTE: 'p' is not valid after this function, so we remember 'next' before this function
 	}
 }
@@ -309,7 +326,7 @@ void FWD_PeerStartProbing(peer_t *p) {
       break;
     }
 
-    int s = NET_UDP_OpenSocket(NULL, 0, false);
+    int s = NET_UDP_OpenSocket(p->to.sa.sa_family, NULL);
     if (s != INVALID_SOCKET) {
       p->probes[p->num_probes].s = s;
       p->probes[p->num_probes].send_time = Sys_DoubleTime();
@@ -356,12 +373,15 @@ static void FWD_CheckProbeCompletion(peer_t *p) {
   }
 
   if (best_idx != -1) {
-    struct sockaddr_in local_addr;
-    socklen_t local_len = sizeof(local_addr);
+    struct sockaddr_storage local_storage;
+    socklen_t local_len = sizeof(local_storage);
+    net_addr_t local_addr;
     char port[16];
     p->s = p->probes[best_idx].s;
-    if (getsockname(p->s, (struct sockaddr *)&local_addr, &local_len) == 0)
-      snprintf(port, sizeof(port), "%u", (unsigned)ntohs(local_addr.sin_port));
+    if (getsockname(p->s, (struct sockaddr *)&local_storage, &local_len) == 0) {
+      NET_CopyAddress(&local_addr, (struct sockaddr *)&local_storage, local_len);
+      snprintf(port, sizeof(port), "%u", (unsigned)NET_GetPort(&local_addr));
+    }
     else
       strlcpy(port, "unknown", sizeof(port));
 
@@ -373,13 +393,13 @@ static void FWD_CheckProbeCompletion(peer_t *p) {
 
     // Notify client about the best ping found
     if (p->proto == pr_qw) {
-      Netchan_OutOfBandPrint(net_socket, &p->from,
+      Netchan_OutOfBandPrint(p->client_socket, &p->from,
                              "%c[qwfwd] Source port %s: min proxy-server RTT %.2f ms (%d/%d replies, %d ports)\n", A2C_PRINT,
                              port, best_rtt * 1000.0,
                              p->probes[best_idx].samples_received,
                              PROBE_SAMPLES_COUNT, p->num_probes);
     } else {
-      Netchan_OutOfBandPrint(net_socket, &p->from,
+      Netchan_OutOfBandPrint(p->client_socket, &p->from,
                              "print\n[qwfwd] Source port %s: min proxy-server RTT %.2f ms (%d/%d replies, %d ports)\n",
                              port, best_rtt * 1000.0,
                              p->probes[best_idx].samples_received,
@@ -401,9 +421,9 @@ static void FWD_CheckProbeCompletion(peer_t *p) {
 
   // Send connection packet to client now that we are ready
   if (p->proto == pr_qw) {
-    Netchan_OutOfBandPrint(net_socket, &p->from, "%c", S2C_CONNECTION);
+    Netchan_OutOfBandPrint(p->client_socket, &p->from, "%c", S2C_CONNECTION);
   } else {
-    Netchan_OutOfBandPrint(net_socket, &p->from, "connectResponse");
+    Netchan_OutOfBandPrint(p->client_socket, &p->from, "connectResponse");
   }
 
   p->ps = ps_connecting;
@@ -472,10 +492,12 @@ Returns true if the packet was STUN and must not be parsed as game traffic.
 static qbool FWD_StunBindingPacket(void)
 {
 	static const byte magic_cookie[4] = { 0x21, 0x12, 0xA4, 0x42 };
-	byte *data = net_message.data;
-	byte *port = (byte *) &net_from.sin_port; // already network byte order
-	byte *ip = (byte *) &net_from.sin_addr.s_addr; // already network byte order
-	byte response[STUN_HEADER_SIZE + 12];
+	const byte *data = net_message.data;
+	const qbool ipv6 = net_from.sa.sa_family == AF_INET6;
+	const byte *port = (const byte *)(ipv6 ? &net_from.v6.sin6_port : &net_from.v4.sin_port);
+	const byte *address = ipv6 ? net_from.v6.sin6_addr.s6_addr : (const byte *)&net_from.v4.sin_addr.s_addr;
+	const int address_size = ipv6 ? 16 : 4;
+	byte response[STUN_HEADER_SIZE + 8 + 16];
 	int len = net_message.cursize;
 	int pos, attr_len, i;
 
@@ -484,7 +506,8 @@ static qbool FWD_StunBindingPacket(void)
 	}
 
 	// only a Binding request whose length field matches the datagram
-	if (data[0] != 0x00 || data[1] != 0x01 || ((data[2] << 8) | data[3]) != len - STUN_HEADER_SIZE) {
+	if ((!ipv6 && net_from.sa.sa_family != AF_INET) || data[0] != 0x00 || data[1] != 0x01 ||
+	    ((data[2] << 8) | data[3]) != len - STUN_HEADER_SIZE) {
 		return true;
 	}
 
@@ -506,30 +529,108 @@ static qbool FWD_StunBindingPacket(void)
 	response[0] = 0x01; // Binding success response
 	response[1] = 0x01;
 	response[2] = 0;
-	response[3] = 12;
+	response[3] = (byte)(8 + address_size);
 	response[20] = 0x00; // XOR-MAPPED-ADDRESS
 	response[21] = 0x20;
 	response[22] = 0;
-	response[23] = 8;
+	response[23] = (byte)(4 + address_size);
 	response[24] = 0;
-	response[25] = 0x01; // IPv4
+	response[25] = ipv6 ? 0x02 : 0x01;
 	response[26] = port[0] ^ magic_cookie[0];
 	response[27] = port[1] ^ magic_cookie[1];
-	for (i = 0; i < 4; i++) {
-		response[28 + i] = ip[i] ^ magic_cookie[i];
+	// The address mask uses the cookie and, for IPv6, the transaction ID.
+	for (i = 0; i < address_size; i++) {
+		response[28 + i] = address[i] ^ data[4 + i];
 	}
 
-	NET_SendPacket(net_from_socket, sizeof(response), response, &net_from);
+	NET_SendPacket(net_from_socket, STUN_HEADER_SIZE + 8 + address_size, response, &net_from);
 	return true;
+}
+
+static void FWD_ReadClients(int listener)
+{
+	peer_t *p;
+	qbool connectionless;
+	int cnt;
+
+	// read it
+	for(;;)
+	{
+		if (!NET_GetPacket(listener, &net_message))
+			break;
+
+		// check for bans.
+		if (SV_IsBanned(&net_from))
+			continue;
+
+		if (net_message.cursize == 1 && net_message.data[0] == A2A_ACK)
+		{
+			if (QRY_SV_PingReply() || net_from.sa.sa_family == AF_INET)
+				continue;
+		}
+
+		// answer STUN Binding requests (browser RTT probes) without forwarding them
+		if (FWD_StunBindingPacket())
+			continue;
+
+		MSG_BeginReading();
+		connectionless = (MSG_ReadLong() == -1);
+
+		if (connectionless)
+		{
+			if (MSG_BadRead())
+				continue;
+
+			if (!SV_ConnectionlessPacket())
+				continue; // seems we do not need forward it
+		}
+
+		// search in peers
+		for (p = peers; p; p = p->next)
+		{
+			// we have this peer already, so forward/send packet to remote server
+			if (NET_CompareAddress(&p->from, &net_from))
+				break;
+		}
+
+		if (!p)
+			continue;
+
+		// forward data to the server/proxy
+		if (p->ps >= ps_connected)
+		{
+			cnt = p->connect_pending ? 0 : 1;
+
+			// A QW client packet starts with two sequence numbers and a little-endian qport.
+			if (p->proto == pr_qw && !connectionless && net_message.cursize > 10 &&
+				net_message.data[10] == clc_stringcmd && !strcmp((char *)net_message.data + 11, "drop"))
+			{
+				unsigned short qport = net_message.data[8] | (net_message.data[9] << 8);
+				if (qport != (unsigned short)p->qport)
+					continue;
+
+				p->ps = ps_drop;
+				SVC_CancelConnectForRoute(p);
+				cnt = 3; // Repeat the drop in case of packet loss.
+			}
+
+			for ( ; cnt > 0; cnt--)
+				NET_SendPacket(p->s, net_message.cursize, net_message.data, &p->to);
+		}
+
+		// Keep the old connection alive while a new destination resolves.
+		time(&p->last);
+	}
 }
 
 static void FWD_network_update(void) {
   net_pollfd_t *pfds = NULL;
   pfd_owner_t *owners = NULL;
   int nfds = 0;
-  int max_fds = 2; // net + stdin
+  int max_fds = 3; // net + net6 + stdin
   int retval;
   int net_idx = -1;
+  int net6_idx = -1;
 #ifndef _WIN32
   int stdin_idx = -1;
 #endif
@@ -561,6 +662,13 @@ static void FWD_network_update(void) {
   pfds[nfds].events = POLLIN;
   pfds[nfds].revents = 0;
   net_idx = nfds++;
+
+  if (net_socket6 != INVALID_SOCKET) {
+    pfds[nfds].fd = net_socket6;
+    pfds[nfds].events = POLLIN;
+    pfds[nfds].revents = 0;
+    net6_idx = nfds++;
+  }
 
   for (p = peers; p; p = p->next) {
     // select on peers sockets
@@ -599,7 +707,8 @@ static void FWD_network_update(void) {
 #endif
 
 retry:
-  retval = qpoll(pfds, nfds, 100);
+  // Wake for input or the next server probe batch, with a 100 ms housekeeping limit.
+  retval = qpoll(pfds, nfds, (QRY_ProbeTimeoutUs(100000) + 999) / 1000);
   if (retval < 0) {
     if (errno == EINTR) {
       goto retry;
@@ -642,78 +751,11 @@ retry:
 #endif
   }
 
-  // if we have input packet on main server/proxy socket, then read it
-  if (net_idx != -1 && (pfds[net_idx].revents & POLLIN)) {
-    qbool connectionless;
-    int cnt;
-
-    // read it
-    for (;;) {
-      if (!NET_GetPacket(net_socket, &net_message))
-        break;
-
-      // check for bans.
-      if (SV_IsBanned(&net_from))
-        continue;
-
-      if (net_message.cursize == 1 && net_message.data[0] == A2A_ACK) {
-        QRY_SV_PingReply();
-
-        continue;
-      }
-
-      // answer STUN Binding requests (browser RTT probes) without forwarding them
-      if (FWD_StunBindingPacket())
-        continue;
-
-      MSG_BeginReading();
-      connectionless = (MSG_ReadLong() == -1);
-
-      if (connectionless) {
-        if (MSG_BadRead())
-          continue;
-
-        if (!SV_ConnectionlessPacket())
-          continue; // seems we do not need forward it
-      }
-
-      // search in peers
-      for (p = peers; p; p = p->next) {
-        // we have this peer already, so forward/send packet to remote server
-        if (NET_CompareAddress(&p->from, &net_from))
-          break;
-      }
-
-      // peer was not found
-      if (!p)
-        continue;
-
-      // forward data to the server/proxy
-      if (p->ps >= ps_connected) {
-        cnt = p->connect_pending ? 0 : 1;
-
-        // A QW client packet starts with two sequence numbers and a
-        // little-endian qport.
-        if (p->proto == pr_qw && !connectionless && net_message.cursize > 10 &&
-            net_message.data[10] == clc_stringcmd &&
-            !strcmp((char *)net_message.data + 11, "drop")) {
-          unsigned short qport = net_message.data[8] | (net_message.data[9] << 8);
-          if (qport != (unsigned short)p->qport)
-            continue;
-
-          p->ps = ps_drop;
-          SVC_CancelConnectForRoute(p);
-          cnt = 3; // Repeat the drop in case of packet loss.
-        }
-
-        for (; cnt > 0; cnt--)
-          NET_SendPacket(p->s, net_message.cursize, net_message.data, &p->to);
-      }
-
-      // Keep the old connection alive while a new destination resolves.
-      time(&p->last);
-    }
-  }
+  // if we have input packets on the listeners, then read them
+  if (net_idx != -1 && (pfds[net_idx].revents & POLLIN))
+    FWD_ReadClients(net_socket);
+  if (net6_idx != -1 && (pfds[net6_idx].revents & POLLIN))
+    FWD_ReadClients(net_socket6);
 
   // now lets check peers sockets, perhaps we have input packets too.
   // NOTE: readiness is read from p->revents / p->probes[].revents, never by
@@ -752,13 +794,13 @@ retry:
           if (!CL_ConnectionlessPacket(p))
             continue; // seems we do not need forward it
 
-          NET_SendPacket(net_socket, net_message.cursize, net_message.data,
+          NET_SendPacket(p->client_socket, net_message.cursize, net_message.data,
                          &p->from);
           continue;
         }
 
         if (!p->connect_pending && p->ps >= ps_connected)
-          NET_SendPacket(net_socket, net_message.cursize, net_message.data,
+          NET_SendPacket(p->client_socket, net_message.cursize, net_message.data,
                          &p->from);
 
         // qqshka: commented out
@@ -786,26 +828,32 @@ int FWD_peers_count(void)
 	return cnt;
 }
 
+qbool FWD_peers_full(void)
+{
+	return FWD_peers_count() >= maxclients->integer;
+}
+
 //======================================================
 
 static void FWD_Cmd_ClList_f(void)
 {
 	peer_t *p;
-	char ipport1[] = "xxx.xxx.xxx.xxx:xxxxx";
-	char ipport2[] = "xxx.xxx.xxx.xxx:xxxxx";
+	char ipport1[NET_ADDRSTRLEN];
+	char ipport2[NET_ADDRSTRLEN];
+	const int address_width = sizeof("xxx.xxx.xxx.xxx:xxxxx") - 1;
 	int idx;
 	time_t current = time(NULL);
 
 	Sys_Printf("=== client list ===\n");
-	Sys_Printf("##id## %-*s %-*s time name\n", sizeof(ipport1)-1, "address from", sizeof(ipport2)-1, "address to");
+	Sys_Printf("##id## %-*s %-*s time name\n", address_width, "address from", address_width, "address to");
 	Sys_Printf("-----------------------------------------------------------------------\n");
 
 	for (idx = 1, p = peers; p; p = p->next, idx++)
 	{
 		Sys_Printf("%6d %-*s %-*s %4d %s\n",
 			p->userid,
-			sizeof(ipport1)-1, NET_AdrToString(&p->from, ipport1, sizeof(ipport1)),
-			sizeof(ipport2)-1, NET_AdrToString(&p->to,   ipport2, sizeof(ipport2)),
+			address_width, NET_AdrToString(&p->from, ipport1, sizeof(ipport1)),
+			address_width, NET_AdrToString(&p->to,   ipport2, sizeof(ipport2)),
 			(int)(current - p->connect)/60, p->name);
 	}
 

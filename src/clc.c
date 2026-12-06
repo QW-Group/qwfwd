@@ -22,6 +22,7 @@ static void CL_SendConnectPacket_QW(peer_t *p)
 // Responses to broadcasts, etc
 static qbool CL_ConnectionlessPacket_QW (peer_t *p) 
 {
+	char address[NET_ADDRSTRLEN];
 	qbool need_forward = false;
 	int c;
 	
@@ -37,7 +38,7 @@ static qbool CL_ConnectionlessPacket_QW (peer_t *p)
 	{
 		case S2C_CHALLENGE:
 		{
-			Sys_DPrintf("%s: challenge\n", inet_ntoa(net_from.sin_addr));
+			Sys_DPrintf("%s: challenge\n", NET_BaseAdrToString(&net_from, address, sizeof(address)));
 			p->challenge = atoi(MSG_ReadString());
 
 			CL_SendConnectPacket_QW(p);
@@ -46,7 +47,7 @@ static qbool CL_ConnectionlessPacket_QW (peer_t *p)
 		}
 		case S2C_CONNECTION:
 		{
-			Sys_DPrintf("%s: connection\n", inet_ntoa(net_from.sin_addr));
+			Sys_DPrintf("%s: connection\n", NET_BaseAdrToString(&net_from, address, sizeof(address)));
 
 			if (p->ps >= ps_connected) 
 			{
@@ -61,7 +62,7 @@ static qbool CL_ConnectionlessPacket_QW (peer_t *p)
 		case A2C_CLIENT_COMMAND: 
 		{
 			// Remote command from gui front end
-			Sys_DPrintf("%s: client command\n", inet_ntoa(net_from.sin_addr));
+			Sys_DPrintf("%s: client command\n", NET_BaseAdrToString(&net_from, address, sizeof(address)));
 
 			break;
 		}
@@ -77,7 +78,7 @@ static qbool CL_ConnectionlessPacket_QW (peer_t *p)
 			}
 			#endif // FTE_PEXT_CHUNKEDDOWNLOADS
 
-//			Sys_Printf("%s: print\n", inet_ntoa(net_from.sin_addr));
+//			Sys_Printf("%s: print\n", NET_BaseAdrToString(&net_from, address, sizeof(address)));
 //			Sys_Printf("%s", MSG_ReadString());
 
 			need_forward = true; // so client have chance to see what server trying to say
@@ -86,12 +87,12 @@ static qbool CL_ConnectionlessPacket_QW (peer_t *p)
 		}
 		case svc_disconnect:
 		{
-			Sys_DPrintf("%s: svc_disconnect\n", inet_ntoa(net_from.sin_addr));
+			Sys_DPrintf("%s: svc_disconnect\n", NET_BaseAdrToString(&net_from, address, sizeof(address)));
 			break;
 		}
 		default:
 		{
-			Sys_DPrintf("CL CL_ConnectionlessPacket %s:\n%c%s\n", inet_ntoa(net_from.sin_addr), c, MSG_ReadString());
+			Sys_DPrintf("CL CL_ConnectionlessPacket %s:\n%c%s\n", NET_BaseAdrToString(&net_from, address, sizeof(address)), c, MSG_ReadString());
 			break;
 		}
 	}
@@ -128,7 +129,7 @@ static void CL_SendConnectPacket_Q3(peer_t *p)
 
 static qbool CL_ConnectionlessPacket_Q3 (peer_t *p) 
 {
-	char	*s, buf[] = "xxx.xxx.xxx.xxx:xxxxx";
+	char	*s, buf[NET_ADDRSTRLEN];
 	char	*c;
 	qbool need_forward = false;
 	
