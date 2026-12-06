@@ -8,7 +8,7 @@
 #define QW_SERVER_PROBE_INTERVAL (1.0 / QW_SERVER_PROBE_BATCHES_PER_SECOND)
 #define QW_SERVER_PROBE_TARGET_SECONDS 20
 #define QW_SERVER_PROBE_MIN_RATE 10
-#define QW_SERVER_PROBE_MAX_RATE (5 * QW_SERVER_PROBE_BATCHES_PER_SECOND)
+#define QW_SERVER_PROBE_MAX_RATE 300
 #define QW_SERVER_CHALLENGE_QUERY "\xff\xff\xff\xff" "getchallenge\n"
 #define QW_SERVER_PING_QUERY "\xff\xff\xff\xffk\n"
 #define QW_SERVER_MIN_PING_REQUEST_TIME 60 // seconds, minimal time interval allowed to sent ping, so we do not spam server too fast
@@ -89,6 +89,7 @@ static int sv_count[2]; // IPv4 and IPv6 have independent discovery limits.
 static server_t *servers;
 static server_t *probe_cursor;	// Next candidate in the round-robin scan.
 static double next_probe_batch;	// Earliest time to send another batch.
+static double startup_probe_until;	// End of the initial two-probe budget.
 static int probe_fraction;	// Remainder of the per-second rate divided over batches.
 static masters_t masters;
 
@@ -667,11 +668,19 @@ static void QRY_SV_ProbeServers(void)
 {
 	int rate, budget;
 	int remaining = sv_count[0] + sv_count[1];
+	int probes = QRY_SV_AvailableCount();
+	double now = Sys_DoubleTime();
 
-	if (!masters_query->integer || !remaining || Sys_DoubleTime() < next_probe_batch)
+	if (!masters_query->integer || !probes || now < next_probe_batch)
 		return;
 
-	rate = (QRY_SV_AvailableCount() + QW_SERVER_PROBE_TARGET_SECONDS - 1) / QW_SERVER_PROBE_TARGET_SECONDS;
+	if (!startup_probe_until)
+		startup_probe_until = now + QW_SERVER_PROBE_TARGET_SECONDS;
+	// Count each address twice at startup to collect initial RTTs sooner.
+	if (now < startup_probe_until)
+		probes *= 2;
+
+	rate = (probes + QW_SERVER_PROBE_TARGET_SECONDS - 1) / QW_SERVER_PROBE_TARGET_SECONDS;
 	rate = (int)bound(QW_SERVER_PROBE_MIN_RATE, rate, QW_SERVER_PROBE_MAX_RATE);
 	// Carry the fractional share only. Unused sends do not accumulate.
 	probe_fraction += rate;
