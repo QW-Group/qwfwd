@@ -13,7 +13,7 @@
 #define QW_SERVER_PROBE_INTERVAL (1.0 / QW_SERVER_PROBE_BATCHES_PER_SECOND)
 #define QW_SERVER_PROBE_TARGET_SECONDS 20
 #define QW_SERVER_PROBE_MIN_RATE 10
-#define QW_SERVER_PROBE_MAX_RATE (5 * QW_SERVER_PROBE_BATCHES_PER_SECOND)
+#define QW_SERVER_PROBE_MAX_RATE 300
 #define QW_SERVER_CHALLENGE_QUERY "\xff\xff\xff\xff" "getchallenge\n"
 #define QW_SERVER_PING_QUERY "\xff\xff\xff\xffk\n"
 #define QW_SERVER_MIN_PING_REQUEST_TIME 60 // seconds, minimal time interval allowed to sent ping, so we do not spam server too fast
