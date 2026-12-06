@@ -3,6 +3,11 @@
 */
 
 #include "qwfwd.h"
+#include <stdint.h>
+
+#ifdef _WIN32
+#include <bcrypt.h>
+#endif
 
 #define QW_SERVER_PROBE_BATCHES_PER_SECOND 10
 #define QW_SERVER_PROBE_INTERVAL (1.0 / QW_SERVER_PROBE_BATCHES_PER_SECOND)
@@ -33,6 +38,34 @@
 #define MAX_SERVERS_IPV4 3200
 #define MAX_SERVERS_IPV6 2048
 #define MAX_LEGACY_PINGSTATUS_SERVERS 512
+
+#define PINGSTATUS_V2_REPLY "\xff\xff\xff\xff" "pingstatusResponse v2\n"
+#define PINGSTATUS_V2_COOKIE "\xff\xff\xff\xff" "p2c"
+#define PINGSTATUS_V2_RESTART "\xff\xff\xff\xff" "p2r"
+#define PINGSTATUS_V2_SERVER_REQUEST_BIT UINT32_C(0x80000000)
+#define PINGSTATUS_V2_COOKIE_PERIOD 30
+#define PINGSTATUS_V2_HEADER_LEN ((sizeof(PINGSTATUS_V2_REPLY) - 1) + 4 + 8 + 2 + 2 + 2)
+#define PINGSTATUS_V2_PACKET_LEN 1200
+#define PINGSTATUS_V2_MAX_PARTS 64
+#define PINGSTATUS_V2_REFRESH 5
+#define PINGSTATUS_V2_LIFETIME 30
+#define PINGSTATUS_V2_SNAPSHOTS (PINGSTATUS_V2_LIFETIME / PINGSTATUS_V2_REFRESH)
+#define PINGSTATUS_V2_CONTROL_RATE 64
+#define PINGSTATUS_V2_CONTROL_BURST 128
+#define PINGSTATUS_V2_CONTROL_IP_RATE 16
+#define PINGSTATUS_V2_CONTROL_IP_BURST 32
+#define PINGSTATUS_V2_DATA_RATE 1024
+#define PINGSTATUS_V2_DATA_BURST 4608
+#define PINGSTATUS_V2_DATA_IP_RATE 256
+#define PINGSTATUS_V2_DATA_IP_BURST 1152
+#define PINGSTATUS_V2_QUOTA_IP_BUCKETS 256
+#define PINGSTATUS_V2_QUOTA_IP_SLOTS 4
+
+// IPv4 records are nine bytes, IPv6 records are 21, and an entry can leave
+// at most 20 unused bytes at the end of a full part.
+_Static_assert(MAX_SERVERS_IPV4 * 9 + MAX_SERVERS_IPV6 * 21 <= PINGSTATUS_V2_MAX_PARTS *
+               (PINGSTATUS_V2_PACKET_LEN - PINGSTATUS_V2_HEADER_LEN - 20),
+               "pingstatus v2 needs room for every discovered server");
 
 #define QW_DEFAULT_SV_FILTER "127.0.0.1" // some masters provide unusable servers, filter them.
 
@@ -91,6 +124,49 @@ static server_t *probe_cursor;	// Next candidate in the round-robin scan.
 static double next_probe_batch;	// Earliest time to send another batch.
 static int probe_fraction;	// Remainder of the per-second rate divided over batches.
 static masters_t masters;
+
+typedef struct
+{
+	byte packet[PINGSTATUS_V2_PACKET_LEN];
+	int length;
+	unsigned entries;
+} pingstatus_part_t;
+
+typedef struct
+{
+	uint64_t id;
+	double created;
+	unsigned count;
+	pingstatus_part_t parts[PINGSTATUS_V2_MAX_PARTS];
+} pingstatus_snapshot_t;
+
+static pingstatus_snapshot_t pingstatus_snapshots[PINGSTATUS_V2_SNAPSHOTS];
+static unsigned pingstatus_current;
+static uint64_t pingstatus_next_id;
+static qbool pingstatus_masters_query;
+
+typedef struct
+{
+	uint64_t hash;
+	double next;
+} pingstatus_ip_quota_t;
+
+typedef struct
+{
+	unsigned rate, burst;
+	unsigned ip_rate, ip_burst;
+	double next;
+	pingstatus_ip_quota_t ips[PINGSTATUS_V2_QUOTA_IP_BUCKETS][PINGSTATUS_V2_QUOTA_IP_SLOTS];
+} pingstatus_quota_t;
+
+static pingstatus_quota_t pingstatus_control_quota = {
+	.rate = PINGSTATUS_V2_CONTROL_RATE, .burst = PINGSTATUS_V2_CONTROL_BURST,
+	.ip_rate = PINGSTATUS_V2_CONTROL_IP_RATE, .ip_burst = PINGSTATUS_V2_CONTROL_IP_BURST
+};
+static pingstatus_quota_t pingstatus_data_quota = {
+	.rate = PINGSTATUS_V2_DATA_RATE, .burst = PINGSTATUS_V2_DATA_BURST,
+	.ip_rate = PINGSTATUS_V2_DATA_IP_RATE, .ip_burst = PINGSTATUS_V2_DATA_IP_BURST
+};
 
 typedef struct
 {
@@ -594,6 +670,11 @@ static qbool QRY_SV_ChallengeExpired(const server_t *sv, double current)
 	return sv->challenge_deadline && current >= sv->challenge_deadline;
 }
 
+static qbool QRY_SV_IsVisible(const server_t *sv, double current)
+{
+	return sv->qw_confirmed && !QRY_SV_ChallengeExpired(sv, current);
+}
+
 static qbool QRY_SV_ProbeServer(server_t *sv, double current)
 {
 	int socket_fd;
@@ -795,6 +876,374 @@ void SVC_QRY_PingStatus(void)
 	NET_SendPacket(net_from_socket, buf.cursize, buf.data, &net_from);
 }
 
+static byte *QRY_PingStatusWriteNumber(byte *out, uint64_t value, unsigned width)
+{
+	for (unsigned i = width; i > 0; i--)
+	{
+		out[i - 1] = (byte)value;
+		value >>= 8;
+	}
+	return out + width;
+}
+
+static pingstatus_snapshot_t *QRY_PingStatusSnapshot(double now)
+{
+	pingstatus_snapshot_t *snapshot = &pingstatus_snapshots[pingstatus_current];
+	pingstatus_part_t *part;
+	const server_t *sv;
+
+	if (snapshot->id && now - snapshot->created < PINGSTATUS_V2_REFRESH)
+		return snapshot;
+
+	pingstatus_current = (pingstatus_current + 1) % PINGSTATUS_V2_SNAPSHOTS;
+	snapshot = &pingstatus_snapshots[pingstatus_current];
+	if (!pingstatus_next_id)
+	{
+#ifdef _WIN32
+		uint32_t process_id = GetCurrentProcessId();
+#else
+		uint32_t process_id = (uint32_t)getpid();
+#endif
+		pingstatus_next_id = ((uint64_t)time(NULL) << 32) | process_id;
+	}
+	snapshot->id = ++pingstatus_next_id;
+	snapshot->created = now;
+	snapshot->count = 1;
+	part = &snapshot->parts[0];
+	part->length = PINGSTATUS_V2_HEADER_LEN;
+	part->entries = 0;
+
+	for (sv = masters_query->integer ? servers : NULL; sv; sv = sv->next)
+	{
+		qbool ipv6 = sv->addr.sa.sa_family == AF_INET6;
+		unsigned address_length = ipv6 ? 16 : 4;
+		const void *address = ipv6 ? (const void *)&sv->addr.v6.sin6_addr : (const void *)&sv->addr.v4.sin_addr;
+		byte *entry;
+		unsigned ping;
+
+		if (!QRY_SV_IsVisible(sv, now))
+			continue;
+		if (part->length + 5 + address_length > PINGSTATUS_V2_PACKET_LEN)
+		{
+			part = &snapshot->parts[snapshot->count++];
+			part->length = PINGSTATUS_V2_HEADER_LEN;
+			part->entries = 0;
+		}
+
+		entry = part->packet + part->length;
+		*entry++ = ipv6 ? 6 : 4;
+		memcpy(entry, address, address_length);
+		entry = QRY_PingStatusWriteNumber(entry + address_length, NET_GetPort(&sv->addr), 2);
+		ping = sv->ping == 0xffff ? 0xffff : (unsigned)min(sv->ping, 0xfffe);
+		QRY_PingStatusWriteNumber(entry, ping, 2);
+		part->length += 5 + address_length;
+		part->entries++;
+	}
+
+	return snapshot;
+}
+
+static void QRY_PingStatusSendPart(pingstatus_snapshot_t *snapshot, unsigned index, uint32_t request_id)
+{
+	pingstatus_part_t *part = &snapshot->parts[index];
+	byte *out = part->packet + sizeof(PINGSTATUS_V2_REPLY) - 1;
+
+	memcpy(part->packet, PINGSTATUS_V2_REPLY, sizeof(PINGSTATUS_V2_REPLY) - 1);
+	out = QRY_PingStatusWriteNumber(out, request_id, 4);
+	out = QRY_PingStatusWriteNumber(out, snapshot->id, 8);
+	out = QRY_PingStatusWriteNumber(out, index + 1, 2);
+	out = QRY_PingStatusWriteNumber(out, snapshot->count, 2);
+	QRY_PingStatusWriteNumber(out, part->entries, 2);
+	NET_SendPacket(net_from_socket, part->length, part->packet, &net_from);
+}
+
+static qbool QRY_PingStatusIsHex(const char *text, size_t width)
+{
+	return strlen(text) == width && strspn(text, "0123456789abcdefABCDEF") == width;
+}
+
+static pingstatus_snapshot_t *QRY_PingStatusFindSnapshot(uint64_t id, double now)
+{
+	for (unsigned i = 0; i < PINGSTATUS_V2_SNAPSHOTS; i++)
+	{
+		pingstatus_snapshot_t *snapshot = &pingstatus_snapshots[i];
+
+		if (id == snapshot->id && now - snapshot->created < PINGSTATUS_V2_LIFETIME)
+			return snapshot;
+	}
+	return NULL;
+}
+
+static uint64_t QRY_PingStatusReadLE(const byte *data, size_t count)
+{
+	uint64_t value = 0;
+
+	for (size_t i = 0; i < count; i++)
+		value |= (uint64_t)data[i] << (8 * i);
+	return value;
+}
+
+static uint64_t QRY_PingStatusRotate(uint64_t value, unsigned shift)
+{
+	return (value << shift) | (value >> (64 - shift));
+}
+
+static void QRY_PingStatusSipRound(uint64_t v[4])
+{
+	v[0] += v[1];
+	v[1] = QRY_PingStatusRotate(v[1], 13) ^ v[0];
+	v[0] = QRY_PingStatusRotate(v[0], 32);
+	v[2] += v[3];
+	v[3] = QRY_PingStatusRotate(v[3], 16) ^ v[2];
+	v[0] += v[3];
+	v[3] = QRY_PingStatusRotate(v[3], 21) ^ v[0];
+	v[2] += v[1];
+	v[1] = QRY_PingStatusRotate(v[1], 17) ^ v[2];
+	v[2] = QRY_PingStatusRotate(v[2], 32);
+}
+
+// SipHash-2-4, https://github.com/veorq/SipHash
+static uint64_t QRY_PingStatusMAC(const byte key[16], const byte *data, size_t length)
+{
+	uint64_t k0 = QRY_PingStatusReadLE(key, 8);
+	uint64_t k1 = QRY_PingStatusReadLE(key + 8, 8);
+	uint64_t v[4] = {UINT64_C(0x736f6d6570736575) ^ k0, UINT64_C(0x646f72616e646f6d) ^ k1,
+	                 UINT64_C(0x6c7967656e657261) ^ k0, UINT64_C(0x7465646279746573) ^ k1};
+	uint64_t tail = (uint64_t)length << 56;
+
+	while (length >= 8)
+	{
+		uint64_t word = QRY_PingStatusReadLE(data, 8);
+		v[3] ^= word;
+		QRY_PingStatusSipRound(v);
+		QRY_PingStatusSipRound(v);
+		v[0] ^= word;
+		data += 8;
+		length -= 8;
+	}
+
+	tail |= QRY_PingStatusReadLE(data, length);
+	v[3] ^= tail;
+	QRY_PingStatusSipRound(v);
+	QRY_PingStatusSipRound(v);
+	v[0] ^= tail;
+	v[2] ^= 0xff;
+	for (unsigned i = 0; i < 4; i++)
+		QRY_PingStatusSipRound(v);
+	return v[0] ^ v[1] ^ v[2] ^ v[3];
+}
+
+static const byte *QRY_PingStatusCookieKey(void)
+{
+	static byte key[16];
+	static qbool tried, ready;
+
+	if (!tried)
+	{
+		tried = true;
+#ifdef _WIN32
+		ready = BCryptGenRandom(NULL, key, sizeof(key), BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0;
+#else
+		FILE *random = fopen("/dev/urandom", "rb");
+		if (random)
+		{
+			ready = fread(key, 1, sizeof(key), random) == sizeof(key);
+			fclose(random);
+		}
+#endif
+		if (!ready)
+			Sys_Printf("pingstatus v2: could not initialize the cookie key\n");
+	}
+	return ready ? key : NULL;
+}
+
+static void QRY_PingStatusIP(byte ip[17])
+{
+	qbool ipv6 = net_from.sa.sa_family == AF_INET6;
+
+	ip[0] = ipv6 ? 6 : 4;
+	if (ipv6)
+		memcpy(ip + 1, &net_from.v6.sin6_addr, sizeof(net_from.v6.sin6_addr));
+	else
+	{
+		memset(ip + 1, 0, 16);
+		memcpy(ip + 1, &net_from.v4.sin_addr, sizeof(net_from.v4.sin_addr));
+	}
+}
+
+static uint64_t QRY_PingStatusCookie(const byte key[16], uint32_t request_id, uint64_t period)
+{
+	// Family, IP (zero-padded for IPv4), scope, port, request ID, period.
+	byte input[1 + 16 + 4 + 2 + 4 + 8];
+	qbool ipv6 = net_from.sa.sa_family == AF_INET6;
+	byte *out = input + 17;
+
+	QRY_PingStatusIP(input);
+	out = QRY_PingStatusWriteNumber(out, ipv6 ? net_from.v6.sin6_scope_id : 0, 4);
+	out = QRY_PingStatusWriteNumber(out, NET_GetPort(&net_from), 2);
+	out = QRY_PingStatusWriteNumber(out, request_id, 4);
+	QRY_PingStatusWriteNumber(out, period, 8);
+	return QRY_PingStatusMAC(key, input, sizeof(input));
+}
+
+static qbool QRY_PingStatusTakeQuota(pingstatus_quota_t *quota, const byte key[16], double now, unsigned packets)
+{
+	// Each datagram advances the quota's clock. Its lead over now is the burst already spent.
+	double global_next = max(quota->next, now) + (double)packets / quota->rate;
+	double ip_next;
+	byte ip[17];
+	uint64_t hash;
+	pingstatus_ip_quota_t *slots, *entry = NULL, *available = NULL;
+
+	if (global_next - now > (double)quota->burst / quota->rate)
+		return false;
+
+	QRY_PingStatusIP(ip);
+	hash = QRY_PingStatusMAC(key, ip, sizeof(ip));
+	slots = quota->ips[hash % PINGSTATUS_V2_QUOTA_IP_BUCKETS];
+	for (unsigned i = 0; i < PINGSTATUS_V2_QUOTA_IP_SLOTS; i++)
+	{
+		if (slots[i].hash == hash)
+		{
+			entry = &slots[i];
+			break;
+		}
+		// Reuse a slot only after its full burst has replenished.
+		if (slots[i].next <= now)
+			available = &slots[i];
+	}
+	if (!entry)
+		entry = available;
+	if (!entry)
+		return false;
+
+	ip_next = max(entry->next, now) + (double)packets / quota->ip_rate;
+	if (ip_next - now > (double)quota->ip_burst / quota->ip_rate)
+		return false;
+
+	// An IP over quota must not spend the shared quota.
+	entry->hash = hash;
+	entry->next = ip_next;
+	quota->next = global_next;
+	return true;
+}
+
+static void QRY_PingStatusSendControl(const byte key[16], double now, qbool restart, uint32_t request_id, uint64_t cookie)
+{
+	const size_t header_size = sizeof(PINGSTATUS_V2_COOKIE) - 1;
+	byte packet[sizeof(PINGSTATUS_V2_COOKIE) - 1 + 2 * (4 + 8)];
+	const int length = restart ? sizeof(packet) : header_size + 4 + 8;
+	byte *out = packet + header_size;
+
+	// An unverified request can only receive this small, non-amplifying reply.
+	if (net_message.cursize < length)
+		return;
+	if (!QRY_PingStatusTakeQuota(&pingstatus_control_quota, key, now, 1))
+		return;
+
+	memcpy(packet, restart ? PINGSTATUS_V2_RESTART : PINGSTATUS_V2_COOKIE, header_size);
+	out = QRY_PingStatusWriteNumber(out, request_id, 4);
+	out = QRY_PingStatusWriteNumber(out, cookie, 8);
+	if (restart)
+	{
+		// Keep server-selected IDs separate from the client's counter.
+		uint32_t new_id = (request_id + UINT32_C(1)) | PINGSTATUS_V2_SERVER_REQUEST_BIT;
+		uint64_t new_cookie = QRY_PingStatusCookie(key, new_id, (uint64_t)now / PINGSTATUS_V2_COOKIE_PERIOD);
+
+		out = QRY_PingStatusWriteNumber(out, new_id, 4);
+		QRY_PingStatusWriteNumber(out, new_cookie, 8);
+	}
+	NET_SendPacket(net_from_socket, length, packet, &net_from);
+}
+
+void SVC_QRY_PingStatusV2(void)
+{
+	int argc = Cmd_Argc();
+	const char *operation = Cmd_Argv(2);
+	qbool initial = argc == 3 && QRY_PingStatusIsHex(operation, 8);
+	qbool retry = argc == 7 && !strcmp(operation, "retry");
+	const char *request = Cmd_Argv(3);
+	const char *token = Cmd_Argv(argc - 1);
+	const byte *key;
+	pingstatus_snapshot_t *snapshot;
+	double now = Sys_DoubleTime();
+	uint64_t period = (uint64_t)now / PINGSTATUS_V2_COOKIE_PERIOD;
+	uint64_t cookie, client_cookie, snapshot_id = 0, parts = UINT64_MAX;
+	uint32_t request_id;
+	unsigned packets;
+	qbool query_enabled = masters_query->integer != 0;
+
+	if (!initial && ((!retry && (argc != 5 || strcmp(operation, "fetch"))) ||
+	                 !QRY_PingStatusIsHex(request, 8) || !QRY_PingStatusIsHex(token, 16)))
+		return;
+
+	if (retry)
+	{
+		const char *id = Cmd_Argv(4);
+		const char *mask = Cmd_Argv(5);
+
+		if (!QRY_PingStatusIsHex(id, 16) || !QRY_PingStatusIsHex(mask, 16))
+			return;
+		snapshot_id = strtoull(id, NULL, 16);
+		parts = strtoull(mask, NULL, 16);
+		if (!snapshot_id || !parts)
+			return;
+	}
+
+	key = QRY_PingStatusCookieKey();
+	if (!key)
+		return;
+	request_id = (uint32_t)strtoul(initial ? operation : request, NULL, 16);
+	cookie = QRY_PingStatusCookie(key, request_id, period);
+	if (initial)
+	{
+		QRY_PingStatusSendControl(key, now, false, request_id, cookie);
+		return;
+	}
+
+	client_cookie = strtoull(token, NULL, 16);
+	if (client_cookie != cookie &&
+	    (!period || client_cookie != QRY_PingStatusCookie(key, request_id, period - 1)))
+	{
+		QRY_PingStatusSendControl(key, now, true, request_id, client_cookie);
+		return;
+	}
+
+	if (pingstatus_masters_query != query_enabled)
+	{
+		pingstatus_masters_query = query_enabled;
+		for (unsigned i = 0; i < PINGSTATUS_V2_SNAPSHOTS; i++)
+			pingstatus_snapshots[i].id = 0;
+	}
+
+	if (retry)
+	{
+		snapshot = QRY_PingStatusFindSnapshot(snapshot_id, now);
+		if (!snapshot)
+		{
+			QRY_PingStatusSendControl(key, now, true, request_id, client_cookie);
+			return;
+		}
+		if (snapshot->count < 64 && (parts >> snapshot->count))
+			return;
+		packets = 0;
+		for (uint64_t selected = parts; selected; selected &= selected - 1)
+			packets++;
+	}
+	else
+	{
+		snapshot = QRY_PingStatusSnapshot(now);
+		packets = snapshot->count;
+	}
+
+	if (!QRY_PingStatusTakeQuota(&pingstatus_data_quota, key, now, packets))
+		return;
+
+	for (unsigned i = 0; i < snapshot->count; i++)
+		if (parts & (UINT64_C(1) << i))
+			QRY_PingStatusSendPart(snapshot, i, request_id);
+}
+
 //==============================================
 // server filters.
 // _FL_ stands for filter.
@@ -883,7 +1332,7 @@ static void QRY_Cmd_SvList_f(void)
 
 	for (idx = 1, sv = servers; sv; sv = sv->next)
 	{
-		if (!sv->qw_confirmed || QRY_SV_ChallengeExpired(sv, current))
+		if (!QRY_SV_IsVisible(sv, current))
 			continue;
 		Sys_Printf("%3d %-*s %d\n",
 			idx, address_width, NET_AdrToString(&sv->addr, ipport, sizeof(ipport)), (int)sv->ping);

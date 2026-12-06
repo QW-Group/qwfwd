@@ -728,7 +728,12 @@ qbool SV_ConnectionlessPacket(void)
 		if (!strcmp(c, "ping") || ( c[0] == A2A_PING && (c[1] == 0 || c[1] == '\n') ) )
 			SVC_Ping();
 		else if (!strcmp(c, "pingstatus"))
-			SVC_QRY_PingStatus();
+		{
+			if (!strcmp(Cmd_Argv(1), "v2"))
+				SVC_QRY_PingStatusV2();
+			else
+				SVC_QRY_PingStatus();
+		}
 		else if (!strcmp(c,"connect"))
 			SVC_DirectConnect();
 		else if (!strcmp(c,"getchallenge"))

@@ -79,7 +79,7 @@ target_include_directories(${PROJECT_NAME} PRIVATE)
 # Check build target, and included sources and libs
 if(UNIX)
 else()
-	target_link_libraries(${PROJECT_NAME} PRIVATE ws2_32)
+	target_link_libraries(${PROJECT_NAME} PRIVATE ws2_32 bcrypt)
 	set(CMAKE_EXE_LINKER_FLAGS "-static-libgcc")
 endif()
 

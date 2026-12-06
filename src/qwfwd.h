@@ -495,6 +495,7 @@ qbool				QRY_SV_PingReply(void);
 qbool				QRY_IsExtendedMasterReply(const byte *packet, size_t length);
 qbool				QRY_HandleMasterReply(void);
 void				SVC_QRY_PingStatus(void);
+void				SVC_QRY_PingStatusV2(void);
 
 //
 // huff.c
