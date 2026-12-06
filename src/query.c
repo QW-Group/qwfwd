@@ -30,7 +30,9 @@
 #define QW_DEFAULT_MASTER_SERVERS "master.quake.world master.quakeservers.net"
 #define QW_DEFAULT_MASTER_SERVER_PORT 27000
 
-#define MAX_SERVERS_PER_FAMILY 512
+#define MAX_SERVERS_IPV4 3200
+#define MAX_SERVERS_IPV6 2048
+#define MAX_LEGACY_PINGSTATUS_SERVERS 512
 
 #define QW_DEFAULT_SV_FILTER "127.0.0.1" // some masters provide unusable servers, filter them.
 
@@ -83,7 +85,7 @@ typedef struct server
 	struct server			*next;			// next server in linked list
 } server_t;
 
-static int sv_count[2]; // IPv6 discovery must leave the IPv4 pingstatus capacity intact.
+static int sv_count[2]; // IPv4 and IPv6 have independent discovery limits.
 static server_t *servers;
 static server_t *probe_cursor;	// Next candidate in the round-robin scan.
 static double next_probe_batch;	// Earliest time to send another batch.
@@ -520,11 +522,12 @@ static server_t *QRY_SV_ByAddr(net_addr_t *addr)
 static void QRY_SV_Add(net_addr_t *addr)
 {
 	server_t *sv = QRY_SV_ByAddr(addr);
-	int *count = &sv_count[addr->sa.sa_family == AF_INET6];
+	const qbool ipv6 = addr->sa.sa_family == AF_INET6;
+	int *count = &sv_count[ipv6];
 
 	if (!sv)
 	{
-		if (*count >= MAX_SERVERS_PER_FAMILY)
+		if (*count >= (ipv6 ? MAX_SERVERS_IPV6 : MAX_SERVERS_IPV4))
 			return;
 
 		if (QRY_FL_Filtered(addr))
@@ -542,7 +545,7 @@ static void QRY_SV_Add(net_addr_t *addr)
 		servers = sv;
 		(*count)++;
 	}
-	else if (addr->sa.sa_family == AF_INET6 && net_socket6 == INVALID_SOCKET)
+	else if (ipv6 && net_socket6 == INVALID_SOCKET)
 		sv->last_seen_at = Sys_DoubleTime();
 }
 
@@ -762,10 +765,19 @@ void SVC_QRY_PingStatus(void)
 	// if we does not query masters then we can't proved reliable info, so do not send servers list
 	if (masters_query->integer)
 	{
+		// New discoveries are prepended. Skip the entries that would not fit in
+		// the former IPv4 list, leaving the legacy reply order intact.
+		int skip = sv_count[0] - MAX_LEGACY_PINGSTATUS_SERVERS;
+
 		for (sv = servers; sv; sv = sv->next)
 		{
 			if (sv->addr.sa.sa_family != AF_INET)
 				continue;
+			if (skip > 0)
+			{
+				skip--;
+				continue;
+			}
 
 			MSG_WriteLong(&buf, *(int *)&sv->addr.v4.sin_addr);
 			MSG_WriteShort(&buf, (short)ntohs(sv->addr.v4.sin_port));
