@@ -30,8 +30,6 @@
 #define QW_DEFAULT_MASTER_SERVERS "master.quake.world master.quakeservers.net"
 #define QW_DEFAULT_MASTER_SERVER_PORT 27000
 
-#define MAX_SERVERS_IPV4 3200
-#define MAX_SERVERS_IPV6 2048
 #define MAX_LEGACY_PINGSTATUS_SERVERS 512
 
 #define QW_DEFAULT_SV_FILTER "127.0.0.1" // some masters provide unusable servers, filter them.
@@ -595,6 +593,11 @@ static qbool QRY_SV_ChallengeExpired(const server_t *sv, double current)
 	return sv->challenge_deadline && current >= sv->challenge_deadline;
 }
 
+static qbool QRY_SV_IsVisible(const server_t *sv, double current)
+{
+	return sv->qw_confirmed && !QRY_SV_ChallengeExpired(sv, current);
+}
+
 static qbool QRY_SV_ProbeServer(server_t *sv, double current)
 {
 	int socket_fd;
@@ -804,6 +807,58 @@ void SVC_QRY_PingStatus(void)
 	NET_SendPacket(net_from_socket, buf.cursize, buf.data, &net_from);
 }
 
+// TCP reply header: magic, version, big-endian payload length and entry count.
+static const byte pingstatus_v2_empty[QRY_PINGSTATUS_V2_HEADER_SIZE] = {'Q', 'W', 'P', 'S', QRY_PINGSTATUS_V2_VERSION};
+
+svc_tcp_response_t *QRY_DisabledPingStatusV2(void)
+{
+	static svc_tcp_response_t response = {
+		.data = pingstatus_v2_empty,
+		.size = sizeof(pingstatus_v2_empty),
+	};
+
+	return masters_query->integer ? NULL : &response;
+}
+
+size_t QRY_BuildPingStatusV2(byte *packet, double now)
+{
+	const server_t *sv;
+	byte *out = packet + QRY_PINGSTATUS_V2_HEADER_SIZE;
+	unsigned int entries = 0;
+	unsigned long payload_size;
+
+	for (sv = masters_query->integer ? servers : NULL; sv; sv = sv->next)
+	{
+		qbool ipv6 = sv->addr.sa.sa_family == AF_INET6;
+		size_t address_size = ipv6 ? 16 : 4;
+		const void *address = ipv6 ? (const void *)&sv->addr.v6.sin6_addr : (const void *)&sv->addr.v4.sin_addr;
+		unsigned int port = NET_GetPort(&sv->addr);
+		unsigned int ping = sv->ping == 0xffff ? 0xffff : min(sv->ping, 0xfffe);
+
+		if (!QRY_SV_IsVisible(sv, now))
+			continue;
+
+		*out++ = ipv6 ? 6 : 4;
+		memcpy(out, address, address_size);
+		out += address_size;
+		*out++ = port >> 8;
+		*out++ = port & 0xff;
+		*out++ = ping >> 8;
+		*out++ = ping & 0xff;
+		entries++;
+	}
+
+	payload_size = out - packet - QRY_PINGSTATUS_V2_HEADER_SIZE;
+	memcpy(packet, pingstatus_v2_empty, sizeof(pingstatus_v2_empty));
+	packet[5] = (byte)(payload_size >> 24);
+	packet[6] = (byte)(payload_size >> 16);
+	packet[7] = (byte)(payload_size >> 8);
+	packet[8] = (byte)payload_size;
+	packet[9] = entries >> 8;
+	packet[10] = entries & 0xff;
+	return out - packet;
+}
+
 //==============================================
 // server filters.
 // _FL_ stands for filter.
@@ -892,7 +947,7 @@ static void QRY_Cmd_SvList_f(void)
 
 	for (idx = 1, sv = servers; sv; sv = sv->next)
 	{
-		if (!sv->qw_confirmed || QRY_SV_ChallengeExpired(sv, current))
+		if (!QRY_SV_IsVisible(sv, current))
 			continue;
 		Sys_Printf("%3d %-*s %d\n",
 			idx, address_width, NET_AdrToString(&sv->addr, ipport, sizeof(ipport)), (int)sv->ping);
