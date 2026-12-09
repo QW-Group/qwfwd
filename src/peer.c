@@ -350,12 +350,15 @@ static void FWD_ReadClients(int listener)
 static void FWD_network_update(void)
 {
 	fd_set rfds;
+	fd_set wfds;
 	struct timeval tv;
 	int retval;
 	int i1;
 	peer_t *p;
 
+retry:
 	FD_ZERO(&rfds);
+	FD_ZERO(&wfds);
 
 	// select on main server socket
 	FD_SET(net_socket, &rfds);
@@ -388,11 +391,14 @@ static void FWD_network_update(void)
 	#endif // _WIN32
 #endif
 
-retry:
 	/* Wake for input or the next probe batch, with a 100 ms housekeeping limit. */
 	tv.tv_sec = 0;
-	tv.tv_usec = QRY_ProbeTimeoutUs(100000);
-	retval = select(i1, &rfds, (fd_set *)0, (fd_set *)0, &tv);
+	tv.tv_usec = NET_TCP_Select(&rfds, &wfds, &i1, QRY_ProbeTimeoutUs(100000));
+#ifdef _WIN32
+	retval = select(i1, &rfds, wfds.fd_count ? &wfds : NULL, NULL, &tv);
+#else
+	retval = select(i1, &rfds, &wfds, NULL, &tv);
+#endif
 	if (retval < 0)
 	{
 		if (errno == EINTR)
@@ -457,6 +463,8 @@ retry:
 		} // if(FD_ISSET(p->s, &rfds))
 
 	} // for (p = peers; p; p = p->next)
+
+	NET_TCP_Service(&rfds, &wfds);
 }
 
 int FWD_peers_count(void)

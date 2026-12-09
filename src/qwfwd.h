@@ -436,6 +436,15 @@ void				Netchan_OutOfBandPrint(int s, const net_addr_t *adr, const char *format,
 void				NET_Init(void);
 
 //
+// net_tcp.c
+//
+
+void				NET_TCP_Init(void);
+void				NET_TCP_Shutdown(void);
+int					NET_TCP_Select(fd_set *reads, fd_set *writes, int *nfds, int timeout_us);
+void				NET_TCP_Service(fd_set *reads, fd_set *writes);
+
+//
 // dns.c
 //
 
@@ -455,6 +464,22 @@ qbool				NET_DNS_Resolve(const char *host, int family, net_dns_callback_t callba
 
 qbool				SV_ConnectionlessPacket (void);
 void				SVC_CancelConnectForRoute(peer_t *p);
+
+//
+// svc_tcp.c
+//
+
+typedef struct svc_tcp_response_s
+{
+	const byte *data;
+	size_t size;
+	void (*release)(struct svc_tcp_response_s *response);
+} svc_tcp_response_t;
+
+// Parses one complete command without its newline and returns a response
+// reference, or NULL if the command is rejected.
+svc_tcp_response_t	*SVC_TCP_Request(const char *request, size_t length, double now);
+void				SVC_TCP_ReleaseResponse(svc_tcp_response_t *response);
 
 //
 // clc.c
@@ -487,6 +512,13 @@ void				Info_SetValueForKeyEx (char *s, const char *key, const char *value, unsi
 #define MAX_SV_FILTERS_PER_FAMILY 16
 #define MAX_SV_FILTERS (2 * MAX_SV_FILTERS_PER_FAMILY)
 
+#define MAX_SERVERS_IPV4 3200
+#define MAX_SERVERS_IPV6 2048
+
+#define QRY_PINGSTATUS_V2_VERSION 2
+#define QRY_PINGSTATUS_V2_HEADER_SIZE 11
+#define QRY_PINGSTATUS_V2_MAX_SIZE (QRY_PINGSTATUS_V2_HEADER_SIZE + MAX_SERVERS_IPV4 * 9 + MAX_SERVERS_IPV6 * 21)
+
 void				QRY_Init(void);
 void				QRY_Frame(void);
 int					QRY_ProbeTimeoutUs(int max_usec);
@@ -495,6 +527,8 @@ qbool				QRY_SV_PingReply(void);
 qbool				QRY_IsExtendedMasterReply(const byte *packet, size_t length);
 qbool				QRY_HandleMasterReply(void);
 void				SVC_QRY_PingStatus(void);
+svc_tcp_response_t	*QRY_DisabledPingStatusV2(void);
+size_t				QRY_BuildPingStatusV2(byte *packet, double now);
 
 //
 // huff.c

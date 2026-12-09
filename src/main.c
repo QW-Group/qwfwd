@@ -157,7 +157,8 @@ DWORD WINAPI FWD_proc(void *lpParameter)
 	NET_Init();				// init network
 	NET_DNS_Init();
 	FWD_Init();				// init peers
-	QRY_Init();				// init query 
+	QRY_Init();				// init query
+	NET_TCP_Init();
 
 	ps.initialized = true;
 
@@ -184,6 +185,7 @@ DWORD WINAPI FWD_proc(void *lpParameter)
 		SV_CleanBansIPList();	// Periodically check is it time to remove some bans.
 	}
 
+	NET_TCP_Shutdown();
 	NET_DNS_Shutdown();
 	Cmd_DeInit();		// this is optional, but helps me check memory leaks
 	Cvar_DeInit();		// this is optional, but helps me check memory leaks

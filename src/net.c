@@ -266,6 +266,15 @@ int NET_UDP_OpenSocket(int family, const net_addr_t *local)
 		return INVALID_SOCKET;
 	}
 
+#ifndef _WIN32
+	if (s >= FD_SETSIZE)
+	{
+		Sys_Printf("NET_UDP_OpenSocket: descriptor %d exceeds select capacity\n", s);
+		closesocket(s);
+		return INVALID_SOCKET;
+	}
+#endif
+
 	if (family == AF_INET6 &&
 	    setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY, (const char *)&ipv6_only, sizeof(ipv6_only)) == SOCKET_ERROR)
 	{

@@ -8,7 +8,7 @@
 #define QW_SERVER_PROBE_INTERVAL (1.0 / QW_SERVER_PROBE_BATCHES_PER_SECOND)
 #define QW_SERVER_PROBE_TARGET_SECONDS 20
 #define QW_SERVER_PROBE_MIN_RATE 10
-#define QW_SERVER_PROBE_MAX_RATE (5 * QW_SERVER_PROBE_BATCHES_PER_SECOND)
+#define QW_SERVER_PROBE_MAX_RATE 300
 #define QW_SERVER_CHALLENGE_QUERY "\xff\xff\xff\xff" "getchallenge\n"
 #define QW_SERVER_PING_QUERY "\xff\xff\xff\xffk\n"
 #define QW_SERVER_MIN_PING_REQUEST_TIME 60 // seconds, minimal time interval allowed to sent ping, so we do not spam server too fast
@@ -30,7 +30,7 @@
 #define QW_DEFAULT_MASTER_SERVERS "master.quake.world master.quakeservers.net"
 #define QW_DEFAULT_MASTER_SERVER_PORT 27000
 
-#define MAX_SERVERS_PER_FAMILY 512
+#define MAX_LEGACY_PINGSTATUS_SERVERS 512
 
 #define QW_DEFAULT_SV_FILTER "127.0.0.1" // some masters provide unusable servers, filter them.
 
@@ -83,10 +83,11 @@ typedef struct server
 	struct server			*next;			// next server in linked list
 } server_t;
 
-static int sv_count[2]; // IPv6 discovery must leave the IPv4 pingstatus capacity intact.
+static int sv_count[2]; // IPv4 and IPv6 have independent discovery limits.
 static server_t *servers;
 static server_t *probe_cursor;	// Next candidate in the round-robin scan.
 static double next_probe_batch;	// Earliest time to send another batch.
+static double startup_probe_until;	// End of the initial two-probe budget.
 static int probe_fraction;	// Remainder of the per-second rate divided over batches.
 static masters_t masters;
 
@@ -520,11 +521,12 @@ static server_t *QRY_SV_ByAddr(net_addr_t *addr)
 static void QRY_SV_Add(net_addr_t *addr)
 {
 	server_t *sv = QRY_SV_ByAddr(addr);
-	int *count = &sv_count[addr->sa.sa_family == AF_INET6];
+	const qbool ipv6 = addr->sa.sa_family == AF_INET6;
+	int *count = &sv_count[ipv6];
 
 	if (!sv)
 	{
-		if (*count >= MAX_SERVERS_PER_FAMILY)
+		if (*count >= (ipv6 ? MAX_SERVERS_IPV6 : MAX_SERVERS_IPV4))
 			return;
 
 		if (QRY_FL_Filtered(addr))
@@ -542,7 +544,7 @@ static void QRY_SV_Add(net_addr_t *addr)
 		servers = sv;
 		(*count)++;
 	}
-	else if (addr->sa.sa_family == AF_INET6 && net_socket6 == INVALID_SOCKET)
+	else if (ipv6 && net_socket6 == INVALID_SOCKET)
 		sv->last_seen_at = Sys_DoubleTime();
 }
 
@@ -589,6 +591,11 @@ static void QRY_SV_free(server_t *sv, qbool unlink)
 static qbool QRY_SV_ChallengeExpired(const server_t *sv, double current)
 {
 	return sv->challenge_deadline && current >= sv->challenge_deadline;
+}
+
+static qbool QRY_SV_IsVisible(const server_t *sv, double current)
+{
+	return sv->qw_confirmed && !QRY_SV_ChallengeExpired(sv, current);
 }
 
 static qbool QRY_SV_ProbeServer(server_t *sv, double current)
@@ -664,11 +671,19 @@ static void QRY_SV_ProbeServers(void)
 {
 	int rate, budget;
 	int remaining = sv_count[0] + sv_count[1];
+	int probes = QRY_SV_AvailableCount();
+	double now = Sys_DoubleTime();
 
-	if (!masters_query->integer || !remaining || Sys_DoubleTime() < next_probe_batch)
+	if (!masters_query->integer || !probes || now < next_probe_batch)
 		return;
 
-	rate = (QRY_SV_AvailableCount() + QW_SERVER_PROBE_TARGET_SECONDS - 1) / QW_SERVER_PROBE_TARGET_SECONDS;
+	if (!startup_probe_until)
+		startup_probe_until = now + QW_SERVER_PROBE_TARGET_SECONDS;
+	// Count each address twice at startup to collect initial RTTs sooner.
+	if (now < startup_probe_until)
+		probes *= 2;
+
+	rate = (probes + QW_SERVER_PROBE_TARGET_SECONDS - 1) / QW_SERVER_PROBE_TARGET_SECONDS;
 	rate = (int)bound(QW_SERVER_PROBE_MIN_RATE, rate, QW_SERVER_PROBE_MAX_RATE);
 	// Carry the fractional share only. Unused sends do not accumulate.
 	probe_fraction += rate;
@@ -762,10 +777,19 @@ void SVC_QRY_PingStatus(void)
 	// if we does not query masters then we can't proved reliable info, so do not send servers list
 	if (masters_query->integer)
 	{
+		// New discoveries are prepended. Skip the entries that would not fit in
+		// the former IPv4 list, leaving the legacy reply order intact.
+		int skip = sv_count[0] - MAX_LEGACY_PINGSTATUS_SERVERS;
+
 		for (sv = servers; sv; sv = sv->next)
 		{
 			if (sv->addr.sa.sa_family != AF_INET)
 				continue;
+			if (skip > 0)
+			{
+				skip--;
+				continue;
+			}
 
 			MSG_WriteLong(&buf, *(int *)&sv->addr.v4.sin_addr);
 			MSG_WriteShort(&buf, (short)ntohs(sv->addr.v4.sin_port));
@@ -781,6 +805,58 @@ void SVC_QRY_PingStatus(void)
 
 	// send the datagram
 	NET_SendPacket(net_from_socket, buf.cursize, buf.data, &net_from);
+}
+
+// TCP reply header: magic, version, big-endian payload length and entry count.
+static const byte pingstatus_v2_empty[QRY_PINGSTATUS_V2_HEADER_SIZE] = {'Q', 'W', 'P', 'S', QRY_PINGSTATUS_V2_VERSION};
+
+svc_tcp_response_t *QRY_DisabledPingStatusV2(void)
+{
+	static svc_tcp_response_t response = {
+		.data = pingstatus_v2_empty,
+		.size = sizeof(pingstatus_v2_empty),
+	};
+
+	return masters_query->integer ? NULL : &response;
+}
+
+size_t QRY_BuildPingStatusV2(byte *packet, double now)
+{
+	const server_t *sv;
+	byte *out = packet + QRY_PINGSTATUS_V2_HEADER_SIZE;
+	unsigned int entries = 0;
+	unsigned long payload_size;
+
+	for (sv = masters_query->integer ? servers : NULL; sv; sv = sv->next)
+	{
+		qbool ipv6 = sv->addr.sa.sa_family == AF_INET6;
+		size_t address_size = ipv6 ? 16 : 4;
+		const void *address = ipv6 ? (const void *)&sv->addr.v6.sin6_addr : (const void *)&sv->addr.v4.sin_addr;
+		unsigned int port = NET_GetPort(&sv->addr);
+		unsigned int ping = sv->ping == 0xffff ? 0xffff : min(sv->ping, 0xfffe);
+
+		if (!QRY_SV_IsVisible(sv, now))
+			continue;
+
+		*out++ = ipv6 ? 6 : 4;
+		memcpy(out, address, address_size);
+		out += address_size;
+		*out++ = port >> 8;
+		*out++ = port & 0xff;
+		*out++ = ping >> 8;
+		*out++ = ping & 0xff;
+		entries++;
+	}
+
+	payload_size = out - packet - QRY_PINGSTATUS_V2_HEADER_SIZE;
+	memcpy(packet, pingstatus_v2_empty, sizeof(pingstatus_v2_empty));
+	packet[5] = (byte)(payload_size >> 24);
+	packet[6] = (byte)(payload_size >> 16);
+	packet[7] = (byte)(payload_size >> 8);
+	packet[8] = (byte)payload_size;
+	packet[9] = entries >> 8;
+	packet[10] = entries & 0xff;
+	return out - packet;
 }
 
 //==============================================
@@ -871,7 +947,7 @@ static void QRY_Cmd_SvList_f(void)
 
 	for (idx = 1, sv = servers; sv; sv = sv->next)
 	{
-		if (!sv->qw_confirmed || QRY_SV_ChallengeExpired(sv, current))
+		if (!QRY_SV_IsVisible(sv, current))
 			continue;
 		Sys_Printf("%3d %-*s %d\n",
 			idx, address_width, NET_AdrToString(&sv->addr, ipport, sizeof(ipport)), (int)sv->ping);
