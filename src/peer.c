@@ -31,10 +31,10 @@ static int parse_color(const char *userinfo, const char *key)
 	return (color < 0) ? 0 : ((color > 16) ? 16 : color);
 }
 
-peer_t	*FWD_peer_new(const net_addr_t *to, const net_addr_t *from, int client_socket, const char *userinfo, int qport, protocol_t proto)
+peer_t	*FWD_peer_new(const net_addr_t *to, const net_addr_t *from, net_socket_t client_socket, const char *userinfo, int qport, protocol_t proto)
 {
 	peer_t *p;
-	int s = INVALID_SOCKET;
+	net_socket_t s = INVALID_SOCKET;
 	qbool new_peer = false;
 	qbool family_changed;
 	int family = to->sa.sa_family;
@@ -135,7 +135,7 @@ static void FWD_peer_free(peer_t *peer, qbool unlink)
 	}
 
 	// free all data related to peer
-	if (peer->s) // there should be no zero socket, it's stdin
+	if (peer->s != INVALID_SOCKET)
 		closesocket(peer->s);
 	Sys_free(peer);
 }
@@ -271,7 +271,7 @@ static qbool FWD_StunBindingPacket(void)
 	return true;
 }
 
-static void FWD_ReadClients(int listener)
+static void FWD_ReadClients(net_socket_t listener)
 {
 	peer_t *p;
 	qbool connectionless;
@@ -353,7 +353,7 @@ static void FWD_network_update(void)
 	fd_set wfds;
 	struct timeval tv;
 	int retval;
-	int i1;
+	int i1 = 0;
 	peer_t *p;
 
 retry:
@@ -362,20 +362,26 @@ retry:
 
 	// select on main server socket
 	FD_SET(net_socket, &rfds);
+#ifndef _WIN32
 	i1 = net_socket + 1;
+#endif
 	if (net_socket6 != INVALID_SOCKET)
 	{
 		FD_SET(net_socket6, &rfds);
+#ifndef _WIN32
 		if (net_socket6 >= i1)
 			i1 = net_socket6 + 1;
+#endif
 	}
 
 	for (p = peers; p; p = p->next)
 	{
 		// select on peers sockets
 		FD_SET(p->s, &rfds);
+#ifndef _WIN32
 		if (p->s >= i1)
 			i1 = p->s + 1;
+#endif
 	}
 
 // if not DLL - read stdin
@@ -395,7 +401,7 @@ retry:
 	tv.tv_sec = 0;
 	tv.tv_usec = NET_TCP_Select(&rfds, &wfds, &i1, QRY_ProbeTimeoutUs(100000));
 #ifdef _WIN32
-	retval = select(i1, &rfds, wfds.fd_count ? &wfds : NULL, NULL, &tv);
+	retval = select(0, &rfds, wfds.fd_count ? &wfds : NULL, NULL, &tv);
 #else
 	retval = select(i1, &rfds, &wfds, NULL, &tv);
 #endif

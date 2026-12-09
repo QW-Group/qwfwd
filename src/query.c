@@ -322,7 +322,7 @@ static void QRY_QueryMasters(void)
 
 	for (i = 0, m = masters.master; i < MAX_MASTER_ADDRESSES; i++, m++)
 	{
-		int socket_fd;
+		net_socket_t socket_fd;
 		qbool query_due = current_time > m->next_query;
 		qbool retry_due = m->next_extended_retry && current_time > m->next_extended_retry;
 
@@ -365,7 +365,7 @@ static void QRY_HeartbeatMasters(void)
 
 	for (i = 0, m = masters.master; i < MAX_MASTER_ADDRESSES; i++, m++)
 	{
-		int socket_fd;
+		net_socket_t socket_fd;
 
 		if (m->state != ms_used || current_time < m->next_heartbeat)
 			continue;
@@ -600,7 +600,7 @@ static qbool QRY_SV_IsVisible(const server_t *sv, double current)
 
 static qbool QRY_SV_ProbeServer(server_t *sv, double current)
 {
-	int socket_fd;
+	net_socket_t socket_fd;
 	double last_check;
 
 	if (QRY_SV_ChallengeExpired(sv, current))

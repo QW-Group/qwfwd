@@ -24,16 +24,10 @@
 #define NET_TCP_BYTES_PER_SECOND (1024 * 1024)
 #define NET_TCP_BURST_BYTES (2 * NET_TCP_BYTES_PER_SECOND)
 
-#ifdef _WIN32
-typedef SOCKET net_tcp_socket_t;
-#else
-typedef int net_tcp_socket_t;
-#endif
-
 typedef struct
 {
 	qbool active;
-	net_tcp_socket_t socket;
+	net_socket_t socket;
 	net_addr_t source;
 	double deadline;
 	size_t received;
@@ -44,7 +38,7 @@ typedef struct
 
 typedef struct
 {
-	net_tcp_socket_t socket;
+	net_socket_t socket;
 	double listen_retry_at;
 	double accept_retry_at;
 } net_tcp_listener_t;
@@ -60,7 +54,7 @@ static double credit_updated;
 static int socket_limit = FD_SETSIZE;
 #endif
 
-static qbool NET_TCP_Selectable(net_tcp_socket_t socket)
+static qbool NET_TCP_Selectable(net_socket_t socket)
 {
 #ifdef _WIN32
 	return socket != INVALID_SOCKET;
@@ -85,11 +79,11 @@ static qbool NET_TCP_Selectable(net_tcp_socket_t socket)
 #endif
 }
 
-static net_tcp_socket_t NET_TCP_OpenListener(int udp_socket)
+static net_socket_t NET_TCP_OpenListener(net_socket_t udp_socket)
 {
 	net_addr_t local = {0};
 	socklen_t address_size = sizeof(local);
-	net_tcp_socket_t tcp_socket;
+	net_socket_t tcp_socket;
 	unsigned long nonblocking = 1;
 	int enabled = 1;
 	char address[NET_ADDRSTRLEN];
@@ -140,7 +134,7 @@ failed:
 
 static void NET_TCP_UpdateListeners(double now, int read_slots)
 {
-	const int udp_sockets[] = {net_socket, net_socket6};
+	const net_socket_t udp_sockets[] = {net_socket, net_socket6};
 
 	// Reserve space for open listeners even when they are waiting for accept credit.
 	for (size_t i = 0; i < NET_TCP_LISTENERS; i++)
@@ -193,7 +187,7 @@ void NET_TCP_Shutdown(void)
 			closesocket(listeners[i].socket);
 }
 
-static void NET_TCP_AddSocket(fd_set *fds, int *nfds, net_tcp_socket_t socket)
+static void NET_TCP_AddSocket(fd_set *fds, int *nfds, net_socket_t socket)
 {
 #ifdef _WIN32
 	// Callers add the game sockets first. Preserve every slot they already use.
@@ -285,7 +279,7 @@ static void NET_TCP_Accept(net_tcp_listener_t *listener)
 	{
 		net_addr_t source = {0};
 		socklen_t source_size = sizeof(source);
-		net_tcp_socket_t socket = accept(listener->socket, &source.sa, &source_size);
+		net_socket_t socket = accept(listener->socket, &source.sa, &source_size);
 		net_tcp_client_t *slot = NULL;
 		unsigned int same_ip = 0;
 		unsigned long nonblocking = 1;

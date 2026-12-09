@@ -19,10 +19,10 @@ static qbool net_ipv6_pktinfo;
 cvar_t				*net_ip;
 cvar_t				*net_port;
 
-int					net_socket;
-int					net_socket6 = INVALID_SOCKET;
+net_socket_t		net_socket;
+net_socket_t		net_socket6 = INVALID_SOCKET;
 net_addr_t			net_from;
-int					net_from_socket;
+net_socket_t		net_from_socket;
 sizebuf_t			net_message;
 static byte			net_message_buffer[65536]; // See NET_GetPacket for the normal game packet limit.
 
@@ -50,7 +50,7 @@ typedef union
 	byte data[NET_CMSG_SPACE(sizeof(struct in6_pktinfo))];
 } net_pktinfo_control_t;
 
-static qbool NET_EnableIPv6PacketInfo(int s)
+static qbool NET_EnableIPv6PacketInfo(net_socket_t s)
 {
 	int enable = 1;
 #ifdef _WIN32
@@ -66,7 +66,7 @@ static qbool NET_EnableIPv6PacketInfo(int s)
 #endif
 }
 
-static int NET_RecvIPv6Packet(int s, byte *data, int capacity, struct sockaddr_storage *from,
+static int NET_RecvIPv6Packet(net_socket_t s, byte *data, int capacity, struct sockaddr_storage *from,
                              struct in6_pktinfo *pktinfo)
 {
 	net_pktinfo_control_t control;
@@ -119,7 +119,7 @@ static int NET_RecvIPv6Packet(int s, byte *data, int capacity, struct sockaddr_s
 	return received;
 }
 
-int NET_GetPacket(int s, sizebuf_t *msg)
+int NET_GetPacket(net_socket_t s, sizebuf_t *msg)
 {
 	int ret;
 	int capacity = msg->maxsize;
@@ -183,7 +183,7 @@ int NET_GetPacket(int s, sizebuf_t *msg)
 
 //=============================================================================
 
-static int NET_SendIPv6Packet(int s, int length, const void *data, const net_addr_t *to)
+static int NET_SendIPv6Packet(net_socket_t s, int length, const void *data, const net_addr_t *to)
 {
 	net_pktinfo_control_t control = {0};
 	net_cmsghdr_t *cmsg;
@@ -230,7 +230,7 @@ static int NET_SendIPv6Packet(int s, int length, const void *data, const net_add
 #endif
 }
 
-void NET_SendPacket(int s, int length, const void *data, const net_addr_t *to)
+void NET_SendPacket(net_socket_t s, int length, const void *data, const net_addr_t *to)
 {
 	socklen_t addrlen = to->sa.sa_family == AF_INET6 ? sizeof(to->v6) : sizeof(to->v4);
 	int result;
@@ -254,9 +254,9 @@ void NET_SendPacket(int s, int length, const void *data, const net_addr_t *to)
 
 //=============================================================================
 
-int NET_UDP_OpenSocket(int family, const net_addr_t *local)
+net_socket_t NET_UDP_OpenSocket(int family, const net_addr_t *local)
 {
-	int s = socket(family, SOCK_DGRAM, IPPROTO_UDP);
+	net_socket_t s = socket(family, SOCK_DGRAM, IPPROTO_UDP);
 	unsigned long nonblocking = 1;
 	int ipv6_only = 1;
 
@@ -451,7 +451,7 @@ Netchan_OutOfBand
 Sends an out-of-band datagram
 ================
 */
-void Netchan_OutOfBand(int s, const net_addr_t *adr, int length, byte *data)
+void Netchan_OutOfBand(net_socket_t s, const net_addr_t *adr, int length, byte *data)
 {
 	sizebuf_t send1;
 	byte send_buf[MAX_MSGLEN + PACKET_HEADER];
@@ -480,7 +480,7 @@ Netchan_OutOfBandPrint
 Sends a text message in an out-of-band datagram
 ================
 */
-void Netchan_OutOfBandPrint(int s, const net_addr_t *adr, const char *format, ...)
+void Netchan_OutOfBandPrint(net_socket_t s, const net_addr_t *adr, const char *format, ...)
 {
 	char string[MAX_MSGLEN + PACKET_HEADER]; // string size should be somehow linked with Netchan_OutOfBand()
 	va_list argptr;
@@ -497,7 +497,7 @@ void Netchan_OutOfBandPrint(int s, const net_addr_t *adr, const char *format, ..
 static const char *NET_InitIPv6(const char *address, unsigned short listen_port)
 {
 	net_addr_t local;
-	int socket6;
+	net_socket_t socket6;
 	qbool wildcard;
 
 	if (!listen_port)

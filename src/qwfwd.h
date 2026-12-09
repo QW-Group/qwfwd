@@ -85,6 +85,12 @@
 
 #endif
 
+#ifdef _WIN32
+typedef SOCKET net_socket_t;
+#else
+typedef int net_socket_t;
+#endif
+
 #ifndef INVALID_SOCKET
 	#define INVALID_SOCKET -1
 #endif
@@ -178,8 +184,8 @@ typedef struct peer
 	int qport;						// qport
 	net_addr_t from;				// client addr
 	net_addr_t to;					// remote addr
-	int client_socket;				// listener used to reach the client
-	int s;							// socket, used for connection to remote host
+	net_socket_t client_socket;		// listener used to reach the client
+	net_socket_t s;					// socket, used for connection to remote host
 	peer_state_t ps;				// peer state
 	qbool connect_pending;			// pause the old route while resolving the new one
 	protocol_t	proto;				// which protocol we use
@@ -288,7 +294,7 @@ qbool			FS_SafePath(const char *in);
 extern	peer_t		*peers;
 
 peer_t		*FWD_peer_by_addr(const net_addr_t *from);
-peer_t		*FWD_peer_new(const net_addr_t *to, const net_addr_t *from, int client_socket, const char *userinfo, int qport, protocol_t proto);
+peer_t		*FWD_peer_new(const net_addr_t *to, const net_addr_t *from, net_socket_t client_socket, const char *userinfo, int qport, protocol_t proto);
 void		FWD_update_peers(void);
 
 int			FWD_peers_count(void);
@@ -406,15 +412,15 @@ double			Sys_DoubleTime (void);
 
 extern	cvar_t			*net_ip, *net_port;
 
-extern	int			net_socket;
-extern	int			net_socket6;
-extern	net_addr_t	net_from;
-extern	int			net_from_socket;
+extern	net_socket_t	net_socket;
+extern	net_socket_t	net_socket6;
+extern	net_addr_t		net_from;
+extern	net_socket_t	net_from_socket;
 extern	sizebuf_t		net_message;
 
-int				NET_GetPacket(int s, sizebuf_t *msg);
-void				NET_SendPacket(int s, int length, const void *data, const net_addr_t *to);
-int				NET_UDP_OpenSocket(int family, const net_addr_t *local);
+int					NET_GetPacket(net_socket_t s, sizebuf_t *msg);
+void				NET_SendPacket(net_socket_t s, int length, const void *data, const net_addr_t *to);
+net_socket_t		NET_UDP_OpenSocket(int family, const net_addr_t *local);
 qbool				NET_ParseIPv4(const char *host, struct in_addr *address);
 qbool				NET_SplitHostPort(char *host, const char **port);
 qbool				NET_ParseNumericAddress(const char *host, net_addr_t *address);
@@ -430,8 +436,8 @@ qbool				NET_CompareAddress(const net_addr_t *a, const net_addr_t *b);
 // return true if adresses equal (does not compare ports)
 qbool				NET_CompareBaseAddress(const net_addr_t *a, const net_addr_t *b);
 
-void				Netchan_OutOfBand(int s, const net_addr_t *adr, int length, byte *data);
-void				Netchan_OutOfBandPrint(int s, const net_addr_t *adr, const char *format, ...);
+void				Netchan_OutOfBand(net_socket_t s, const net_addr_t *adr, int length, byte *data);
+void				Netchan_OutOfBandPrint(net_socket_t s, const net_addr_t *adr, const char *format, ...);
 
 void				NET_Init(void);
 
