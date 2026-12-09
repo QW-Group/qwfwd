@@ -186,6 +186,7 @@ DWORD WINAPI FWD_proc(void *lpParameter)
 	}
 
 	NET_TCP_Shutdown();
+	FWD_Shutdown();
 	NET_DNS_Shutdown();
 	Cmd_DeInit();		// this is optional, but helps me check memory leaks
 	Cvar_DeInit();		// this is optional, but helps me check memory leaks

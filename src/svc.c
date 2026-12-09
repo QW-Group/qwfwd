@@ -188,7 +188,8 @@ static qbool CheckUserinfo( char *userinfobuf, unsigned int bufsize, char *useri
 typedef struct
 {
 	net_addr_t from;
-	int socket, port, qport, challenge;
+	net_socket_t socket;
+	int port, qport, challenge;
 	protocol_t proto;
 	char host[MAX_PRX_HOST];
 	char userinfo[MAX_INFO_STRING];

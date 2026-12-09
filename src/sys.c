@@ -260,7 +260,7 @@ double bound( double a, double b, double c )
 #endif
 
 // handle keyboard input
-void Sys_ReadSTDIN(proxy_static_t *cluster, fd_set socketset)
+void Sys_ReadSTDIN(proxy_static_t *cluster, qbool ready)
 {
 // if not DLL - read stdin
 #ifndef APP_DLL
@@ -318,7 +318,7 @@ void Sys_ReadSTDIN(proxy_static_t *cluster, fd_set socketset)
 
 #else // _WIN32
 
-	if (FD_ISSET(STDIN, &socketset))
+	if (ready)
 	{
 		cluster->inputlength = read (STDIN, cluster->commandinput, sizeof(cluster->commandinput));
 		if (cluster->inputlength >= 1)
