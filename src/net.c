@@ -266,15 +266,6 @@ net_socket_t NET_UDP_OpenSocket(int family, const net_addr_t *local)
 		return INVALID_SOCKET;
 	}
 
-#ifndef _WIN32
-	if (s >= FD_SETSIZE)
-	{
-		Sys_Printf("NET_UDP_OpenSocket: descriptor %d exceeds select capacity\n", s);
-		closesocket(s);
-		return INVALID_SOCKET;
-	}
-#endif
-
 	if (family == AF_INET6 &&
 	    setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY, (const char *)&ipv6_only, sizeof(ipv6_only)) == SOCKET_ERROR)
 	{
@@ -306,6 +297,57 @@ net_socket_t NET_UDP_OpenSocket(int family, const net_addr_t *local)
 	}
 
 	return s;
+}
+
+size_t NET_PollAdd(net_poll_t *poll, net_socket_t socket, short events)
+{
+	net_pollfd_t *fd;
+	size_t index;
+
+	if (socket == INVALID_SOCKET)
+		return NET_POLL_NONE;
+
+	if (poll->count == poll->capacity)
+	{
+		size_t capacity = poll->capacity ? poll->capacity * 2 : 128;
+		if (capacity < poll->capacity || capacity > (size_t)-1 / sizeof(*fd))
+			Sys_Error("NET_PollAdd: too many sockets");
+
+		fd = realloc(poll->fds, capacity * sizeof(*fd));
+		if (!fd)
+			Sys_Error("NET_PollAdd: out of memory");
+		poll->fds = fd;
+		poll->capacity = capacity;
+	}
+
+	index = poll->count++;
+	fd = &poll->fds[index];
+	fd->fd = socket;
+	fd->events = events;
+	fd->revents = 0;
+	return index;
+}
+
+int NET_PollWait(const net_poll_t *poll_set, int timeout_us)
+{
+	// Round up so a sub-millisecond deadline does not turn into a busy loop.
+	int timeout_ms = (timeout_us + 999) / 1000;
+	int result;
+#ifdef _WIN32
+	const int interrupted = WSAEINTR;
+	result = WSAPoll(poll_set->fds, (ULONG)poll_set->count, timeout_ms);
+#else
+	const int interrupted = EINTR;
+	result = poll(poll_set->fds, (nfds_t)poll_set->count, timeout_ms);
+#endif
+
+	if (result == SOCKET_ERROR)
+	{
+		int error = qerrno;
+		if (error != interrupted)
+			Sys_Printf("NET_PollWait: socket wait failed (%i)\n", error);
+	}
+	return result;
 }
 
 qbool NET_ParseIPv4(const char *host, struct in_addr *address)

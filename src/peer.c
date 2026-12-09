@@ -6,6 +6,7 @@
 
 peer_t *peers = NULL;
 static int userid = 0;
+static net_poll_t network_poll;
 
 peer_t	*FWD_peer_by_addr(const net_addr_t *from)
 {
@@ -77,7 +78,11 @@ peer_t	*FWD_peer_new(const net_addr_t *to, const net_addr_t *from, net_socket_t 
 	}
 
 	if (s != INVALID_SOCKET)
+	{
 		p->s = s;
+		// A new socket has no readiness result from the current poll.
+		p->poll_index = NET_POLL_NONE;
+	}
 	p->from		= *from;
 	p->to		= *to;
 	p->client_socket = client_socket;
@@ -349,88 +354,48 @@ static void FWD_ReadClients(net_socket_t listener)
 
 static void FWD_network_update(void)
 {
-	fd_set rfds;
-	fd_set wfds;
-	struct timeval tv;
-	int retval;
-	int i1 = 0;
 	peer_t *p;
+	size_t ipv4, ipv6;
+	size_t stdin_index = NET_POLL_NONE;
+	short events;
+	int timeout_us, ready;
 
-retry:
-	FD_ZERO(&rfds);
-	FD_ZERO(&wfds);
-
-	// select on main server socket
-	FD_SET(net_socket, &rfds);
-#ifndef _WIN32
-	i1 = net_socket + 1;
-#endif
-	if (net_socket6 != INVALID_SOCKET)
-	{
-		FD_SET(net_socket6, &rfds);
-#ifndef _WIN32
-		if (net_socket6 >= i1)
-			i1 = net_socket6 + 1;
-#endif
-	}
-
+	network_poll.count = 0;
+	ipv4 = NET_PollAdd(&network_poll, net_socket, NET_POLL_READ);
+	ipv6 = NET_PollAdd(&network_poll, net_socket6, NET_POLL_READ);
 	for (p = peers; p; p = p->next)
-	{
-		// select on peers sockets
-		FD_SET(p->s, &rfds);
-#ifndef _WIN32
-		if (p->s >= i1)
-			i1 = p->s + 1;
-#endif
-	}
+		p->poll_index = NET_PollAdd(&network_poll, p->s, NET_POLL_READ);
 
-// if not DLL - read stdin
-#ifndef APP_DLL
-	#ifndef _WIN32
-	// try read stdin only if connected to a terminal.
+#if !defined(APP_DLL) && !defined(_WIN32)
 	if (isatty(STDIN) && isatty(STDOUT))
-	{
-		FD_SET(STDIN, &rfds);
-		if (STDIN >= i1)
-			i1 = STDIN + 1;
-	}
-	#endif // _WIN32
+		stdin_index = NET_PollAdd(&network_poll, STDIN, NET_POLL_READ);
 #endif
 
-	/* Wake for input or the next probe batch, with a 100 ms housekeeping limit. */
-	tv.tv_sec = 0;
-	tv.tv_usec = NET_TCP_Select(&rfds, &wfds, &i1, QRY_ProbeTimeoutUs(100000));
-#ifdef _WIN32
-	retval = select(0, &rfds, wfds.fd_count ? &wfds : NULL, NULL, &tv);
-#else
-	retval = select(i1, &rfds, &wfds, NULL, &tv);
-#endif
-	if (retval < 0)
-	{
-		if (errno == EINTR)
-		{
-			goto retry;
-		}
-		perror("select");
-		return;
-	}
-
-	// read console input.
-	// NOTE: we do not do that if we are in DLL mode...
-	Sys_ReadSTDIN(&ps, rfds);
-
-	if (retval <= 0)
+	// Wake for input or the next probe batch, with a 100 ms housekeeping limit.
+	timeout_us = NET_TCP_Poll(&network_poll, QRY_ProbeTimeoutUs(100000));
+	ready = NET_PollWait(&network_poll, timeout_us);
+	if (ready < 0)
 		return;
 
-	if (FD_ISSET(net_socket, &rfds))
+	Sys_ReadSTDIN(&ps, (NET_PollEvents(&network_poll, stdin_index) & NET_POLL_READ) != 0);
+	if (ready == 0)
+		return;
+
+	events = NET_PollEvents(&network_poll, ipv4) | NET_PollEvents(&network_poll, ipv6);
+	if (events & POLLNVAL)
+		Sys_Error("FWD_network_update: invalid UDP listener");
+	if (NET_PollEvents(&network_poll, ipv4) & (NET_POLL_READ | POLLERR))
 		FWD_ReadClients(net_socket);
-	if (net_socket6 != INVALID_SOCKET && FD_ISSET(net_socket6, &rfds))
+	if (NET_PollEvents(&network_poll, ipv6) & (NET_POLL_READ | POLLERR))
 		FWD_ReadClients(net_socket6);
 
 	// now lets check peers sockets, perhaps we have input packets too
 	for (p = peers; p; p = p->next)
 	{
-		if (p->ps != ps_drop && FD_ISSET(p->s, &rfds))
+		events = NET_PollEvents(&network_poll, p->poll_index);
+		if (events & POLLNVAL)
+			p->ps = ps_drop;
+		if (p->ps != ps_drop && (events & (NET_POLL_READ | POLLERR)))
 		{
 			// yeah, we have packet, read it then
 			for (;;)
@@ -466,11 +431,11 @@ retry:
 //				time(&p->last);
 
 			} // for (;;)
-		} // if(FD_ISSET(p->s, &rfds))
+		}
 
 	} // for (p = peers; p; p = p->next)
 
-	NET_TCP_Service(&rfds, &wfds);
+	NET_TCP_Service(&network_poll);
 }
 
 int FWD_peers_count(void)
@@ -488,16 +453,7 @@ int FWD_peers_count(void)
 
 qbool FWD_peers_full(void)
 {
-	int limit = maxclients->integer;
-#ifdef _WIN32
-	int listener_count = net_socket6 == INVALID_SOCKET ? 1 : 2;
-	int socket_limit = FD_SETSIZE - listener_count;
-
-	// Winsock silently leaves sockets out of a full fd_set.
-	if (limit > socket_limit)
-		limit = socket_limit;
-#endif
-	return FWD_peers_count() >= limit;
+	return FWD_peers_count() >= maxclients->integer;
 }
 
 //======================================================
@@ -547,3 +503,8 @@ void FWD_Init(void)
 	Cmd_AddCommand("cllist", FWD_Cmd_ClList_f);
 }
 
+void FWD_Shutdown(void)
+{
+	free(network_poll.fds);
+	network_poll = (net_poll_t){0};
+}

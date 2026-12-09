@@ -25,11 +25,6 @@
 
 #ifdef _WIN32
 
-#ifndef FD_SETSIZE
-// Allow at least the default 128 peers and both UDP listeners.
-#define FD_SETSIZE 256
-#endif
-
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <conio.h>
@@ -67,6 +62,7 @@
 
 #else
 
+#include <poll.h>
 #include <sys/time.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
@@ -87,9 +83,29 @@
 
 #ifdef _WIN32
 typedef SOCKET net_socket_t;
+typedef WSAPOLLFD net_pollfd_t;
+#define NET_POLL_READ POLLRDNORM
+#define NET_POLL_WRITE POLLWRNORM
 #else
 typedef int net_socket_t;
+typedef struct pollfd net_pollfd_t;
+#define NET_POLL_READ POLLIN
+#define NET_POLL_WRITE POLLOUT
 #endif
+
+typedef struct
+{
+	net_pollfd_t *fds;
+	size_t count;
+	size_t capacity;
+} net_poll_t;
+
+#define NET_POLL_NONE ((size_t)-1)
+
+static inline short NET_PollEvents(const net_poll_t *poll, size_t index)
+{
+	return index == NET_POLL_NONE ? 0 : poll->fds[index].revents;
+}
 
 #ifndef INVALID_SOCKET
 	#define INVALID_SOCKET -1
@@ -186,6 +202,7 @@ typedef struct peer
 	net_addr_t to;					// remote addr
 	net_socket_t client_socket;		// listener used to reach the client
 	net_socket_t s;					// socket, used for connection to remote host
+	size_t poll_index;
 	peer_state_t ps;				// peer state
 	qbool connect_pending;			// pause the old route while resolving the new one
 	protocol_t	proto;				// which protocol we use
@@ -301,6 +318,7 @@ int			FWD_peers_count(void);
 qbool			FWD_peers_full(void);
 
 void		FWD_Init(void);
+void		FWD_Shutdown(void);
 
 //
 // msg.c
@@ -402,7 +420,7 @@ double			max( double a, double b );
 double			bound( double a, double b, double c );
 
 // handle keyboard input
-void			Sys_ReadSTDIN(proxy_static_t *cluster, fd_set socketset);
+void			Sys_ReadSTDIN(proxy_static_t *cluster, qbool ready);
 
 double			Sys_DoubleTime (void);
 
@@ -421,6 +439,8 @@ extern	sizebuf_t		net_message;
 int					NET_GetPacket(net_socket_t s, sizebuf_t *msg);
 void				NET_SendPacket(net_socket_t s, int length, const void *data, const net_addr_t *to);
 net_socket_t		NET_UDP_OpenSocket(int family, const net_addr_t *local);
+size_t				NET_PollAdd(net_poll_t *poll, net_socket_t socket, short events);
+int					NET_PollWait(const net_poll_t *poll, int timeout_us);
 qbool				NET_ParseIPv4(const char *host, struct in_addr *address);
 qbool				NET_SplitHostPort(char *host, const char **port);
 qbool				NET_ParseNumericAddress(const char *host, net_addr_t *address);
@@ -447,8 +467,8 @@ void				NET_Init(void);
 
 void				NET_TCP_Init(void);
 void				NET_TCP_Shutdown(void);
-int					NET_TCP_Select(fd_set *reads, fd_set *writes, int *nfds, int timeout_us);
-void				NET_TCP_Service(fd_set *reads, fd_set *writes);
+int					NET_TCP_Poll(net_poll_t *poll, int timeout_us);
+void				NET_TCP_Service(const net_poll_t *poll);
 
 //
 // dns.c

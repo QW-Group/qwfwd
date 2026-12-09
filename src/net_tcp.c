@@ -5,7 +5,7 @@
 #include "qwfwd.h"
 
 #ifndef _WIN32
-#include <fcntl.h>
+#include <limits.h>
 #include <sys/resource.h>
 #endif
 
@@ -28,6 +28,7 @@ typedef struct
 {
 	qbool active;
 	net_socket_t socket;
+	size_t poll_index;
 	net_addr_t source;
 	double deadline;
 	size_t received;
@@ -39,6 +40,7 @@ typedef struct
 typedef struct
 {
 	net_socket_t socket;
+	size_t poll_index;
 	double listen_retry_at;
 	double accept_retry_at;
 } net_tcp_listener_t;
@@ -51,33 +53,27 @@ static double accept_credit = NET_TCP_ACCEPT_BURST;
 static double write_credit = NET_TCP_BURST_BYTES;
 static double credit_updated;
 #ifndef _WIN32
-static int socket_limit = FD_SETSIZE;
-#endif
+static int socket_limit;
 
-static qbool NET_TCP_Selectable(net_socket_t socket)
+// Leave room for new game peers and one replacement UDP socket.
+static qbool NET_TCP_HasSocketReserve(void)
 {
-#ifdef _WIN32
-	return socket != INVALID_SOCKET;
-#else
+	int peers = FWD_peers_count();
+	int pending_peers = maxclients->integer > peers ? maxclients->integer - peers : 0;
 	int free_slots = 0;
-	int peers, pending_peers;
 
-	if (socket < 0 || socket >= socket_limit)
+	if (socket_limit == 0)
+		return true;
+	if (pending_peers >= socket_limit)
 		return false;
 
-	// A low descriptor may have been freed by a game peer. Count open slots
-	// directly, including when higher descriptors are already occupied.
-	peers = FWD_peers_count();
-	pending_peers = maxclients->integer > peers ? maxclients->integer - peers : 0;
-
-	// Existing peers may need to open a replacement UDP socket before closing
-	// the current one. Keep one slot for that even when all peers are present.
+	// Count free slots directly, including holes below already open descriptors.
 	for (int fd = 0; fd < socket_limit; fd++)
 		if (fcntl(fd, F_GETFD) == -1 && errno == EBADF && ++free_slots > pending_peers)
 			return true;
 	return false;
-#endif
 }
+#endif
 
 static net_socket_t NET_TCP_OpenListener(net_socket_t udp_socket)
 {
@@ -96,14 +92,21 @@ static net_socket_t NET_TCP_OpenListener(net_socket_t udp_socket)
 	}
 
 	tcp_socket = socket(local.sa.sa_family, SOCK_STREAM, IPPROTO_TCP);
-	if (!NET_TCP_Selectable(tcp_socket))
+	if (tcp_socket == INVALID_SOCKET)
 	{
-		Sys_Printf("pingstatus TCP: cannot open a select-compatible listener at %s, retrying in %d s\n",
-			NET_AdrToString(&local, address, sizeof(address)), NET_TCP_LISTEN_RETRY_SECONDS);
-		if (tcp_socket != INVALID_SOCKET)
-			closesocket(tcp_socket);
+		Sys_Printf("pingstatus TCP: cannot open listener at %s (%i), retrying in %d s\n",
+			NET_AdrToString(&local, address, sizeof(address)), qerrno, NET_TCP_LISTEN_RETRY_SECONDS);
 		return INVALID_SOCKET;
 	}
+#ifndef _WIN32
+	if (!NET_TCP_HasSocketReserve())
+	{
+		Sys_Printf("pingstatus TCP: reserving descriptors for UDP peers, retrying in %d s\n",
+			NET_TCP_LISTEN_RETRY_SECONDS);
+		closesocket(tcp_socket);
+		return INVALID_SOCKET;
+	}
+#endif
 
 	if (local.sa.sa_family == AF_INET6 &&
 	    setsockopt(tcp_socket, IPPROTO_IPV6, IPV6_V6ONLY, (const char *)&enabled, sizeof(enabled)) == SOCKET_ERROR)
@@ -132,16 +135,11 @@ failed:
 	}
 }
 
-static void NET_TCP_UpdateListeners(double now, int read_slots)
+static void NET_TCP_UpdateListeners(double now)
 {
 	const net_socket_t udp_sockets[] = {net_socket, net_socket6};
 
-	// Reserve space for open listeners even when they are waiting for accept credit.
 	for (size_t i = 0; i < NET_TCP_LISTENERS; i++)
-		if (listeners[i].socket != INVALID_SOCKET)
-			read_slots--;
-
-	for (size_t i = 0; i < NET_TCP_LISTENERS && read_slots > 0; i++)
 	{
 		net_tcp_listener_t *listener = &listeners[i];
 
@@ -152,8 +150,6 @@ static void NET_TCP_UpdateListeners(double now, int read_slots)
 		listener->socket = NET_TCP_OpenListener(udp_sockets[i]);
 		if (listener->socket == INVALID_SOCKET)
 			listener->listen_retry_at = now + NET_TCP_LISTEN_RETRY_SECONDS;
-		else
-			read_slots--;
 	}
 }
 
@@ -162,11 +158,11 @@ void NET_TCP_Init(void)
 #ifndef _WIN32
 	struct rlimit limit;
 
-	if (getrlimit(RLIMIT_NOFILE, &limit) == 0 && limit.rlim_cur < (rlim_t)socket_limit)
-		socket_limit = (int)limit.rlim_cur;
+	if (getrlimit(RLIMIT_NOFILE, &limit) == 0 && limit.rlim_cur != RLIM_INFINITY)
+		socket_limit = (int)min(limit.rlim_cur, (rlim_t)INT_MAX);
 #endif
 
-	NET_TCP_UpdateListeners(Sys_DoubleTime(), NET_TCP_LISTENERS);
+	NET_TCP_UpdateListeners(Sys_DoubleTime());
 }
 
 static void NET_TCP_Close(net_tcp_client_t *client)
@@ -187,24 +183,10 @@ void NET_TCP_Shutdown(void)
 			closesocket(listeners[i].socket);
 }
 
-static void NET_TCP_AddSocket(fd_set *fds, int *nfds, net_socket_t socket)
-{
-#ifdef _WIN32
-	// Callers add the game sockets first. Preserve every slot they already use.
-	if (fds->fd_count == FD_SETSIZE)
-		return;
-#else
-	if (socket >= *nfds)
-		*nfds = socket + 1;
-#endif
-	FD_SET(socket, fds);
-}
-
-int NET_TCP_Select(fd_set *reads, fd_set *writes, int *nfds, int timeout_us)
+int NET_TCP_Poll(net_poll_t *poll, int timeout_us)
 {
 	double now = Sys_DoubleTime();
 	double elapsed = now - credit_updated;
-	int read_slots = NET_TCP_LISTENERS;
 
 	accept_credit = min(NET_TCP_ACCEPT_BURST,
 		accept_credit + elapsed * NET_TCP_ACCEPTS_PER_SECOND);
@@ -212,7 +194,6 @@ int NET_TCP_Select(fd_set *reads, fd_set *writes, int *nfds, int timeout_us)
 		write_credit + elapsed * NET_TCP_BYTES_PER_SECOND);
 	credit_updated = now;
 
-	// Register accepted connections before admitting more on Winsock's bounded read set.
 	for (size_t i = 0; i < NET_TCP_CONNECTIONS; i++)
 	{
 		net_tcp_client_t *client = &clients[i];
@@ -230,38 +211,27 @@ int NET_TCP_Select(fd_set *reads, fd_set *writes, int *nfds, int timeout_us)
 		if (remaining_us < timeout_us)
 			timeout_us = (int)remaining_us + 1;
 
+		client->poll_index = NET_POLL_NONE;
 		if (!client->response)
-			NET_TCP_AddSocket(reads, nfds, client->socket);
+			client->poll_index = NET_PollAdd(poll, client->socket, NET_POLL_READ);
 		else if (write_credit >= 1)
-			NET_TCP_AddSocket(writes, nfds, client->socket);
+			client->poll_index = NET_PollAdd(poll, client->socket, NET_POLL_WRITE);
 		else if (timeout_us > 1000)
 			timeout_us = 1000; // Refill credit before selecting a writable socket again.
 	}
 
-#ifdef _WIN32
-	read_slots = FD_SETSIZE - (int)reads->fd_count;
-#endif
-	NET_TCP_UpdateListeners(now, read_slots);
+	NET_TCP_UpdateListeners(now);
 
-	for (size_t visited = 0, i = next_listener; visited < NET_TCP_LISTENERS;
-	     visited++, i = (i + 1) % NET_TCP_LISTENERS)
+	for (size_t i = 0; i < NET_TCP_LISTENERS; i++)
 	{
-		if (listeners[i].socket == INVALID_SOCKET || now < listeners[i].accept_retry_at)
+		net_tcp_listener_t *listener = &listeners[i];
+
+		listener->poll_index = NET_POLL_NONE;
+		if (listener->socket == INVALID_SOCKET || now < listener->accept_retry_at)
 			continue;
 
 		if (accept_credit >= 1)
-		{
-#ifdef _WIN32
-			if (reads->fd_count == FD_SETSIZE)
-			{
-				// Start at the listener that did not fit on the next select
-				// pass, even when the registered listener has been idle.
-				next_listener = i;
-				break;
-			}
-#endif
-			NET_TCP_AddSocket(reads, nfds, listeners[i].socket);
-		}
+			listener->poll_index = NET_PollAdd(poll, listener->socket, NET_POLL_READ);
 		else
 		{
 			// A pending connection keeps the listener readable. Wait for credit.
@@ -313,8 +283,11 @@ static void NET_TCP_Accept(net_tcp_listener_t *listener)
 				same_ip++;
 		}
 
-		if (!slot || same_ip >= NET_TCP_PER_IP || !NET_TCP_Selectable(socket) ||
-		    SV_IsBanned(&source) || ioctlsocket(socket, FIONBIO, &nonblocking) == SOCKET_ERROR)
+		if (!slot || same_ip >= NET_TCP_PER_IP || SV_IsBanned(&source) ||
+#ifndef _WIN32
+		    !NET_TCP_HasSocketReserve() ||
+#endif
+		    ioctlsocket(socket, FIONBIO, &nonblocking) == SOCKET_ERROR)
 		{
 			closesocket(socket);
 			continue;
@@ -379,7 +352,7 @@ static void NET_TCP_Write(net_tcp_client_t *client)
 	NET_TCP_Close(client);
 }
 
-void NET_TCP_Service(fd_set *reads, fd_set *writes)
+void NET_TCP_Service(const net_poll_t *poll)
 {
 	unsigned int index = next_client;
 	int operations = 0;
@@ -389,34 +362,46 @@ void NET_TCP_Service(fd_set *reads, fd_set *writes)
 	{
 		net_tcp_client_t *client = &clients[index];
 		double now;
+		short events;
 
 		if (!client->active)
 			continue;
 
 		now = Sys_DoubleTime();
-		if (now >= client->deadline)
+		events = NET_PollEvents(poll, client->poll_index);
+		if (now >= client->deadline || (events & (POLLERR | POLLNVAL)))
 			NET_TCP_Close(client);
-		else if (client->response && write_credit >= 1 && FD_ISSET(client->socket, writes))
+		else if (client->response && write_credit >= 1 && (events & NET_POLL_WRITE))
 		{
 			NET_TCP_Write(client);
 			next_client = (index + 1) % NET_TCP_CONNECTIONS;
 			operations++;
 		}
-		else if (!client->response && FD_ISSET(client->socket, reads))
+		else if (!client->response && (events & (NET_POLL_READ | POLLHUP)))
 		{
 			NET_TCP_Read(client, now);
 			next_client = (index + 1) % NET_TCP_CONNECTIONS;
 			operations++;
 		}
+		else if (events & POLLHUP)
+			NET_TCP_Close(client);
 	}
 
 	// Alternate which listener gets the next token when both have a backlog.
 	for (size_t visited = 0, i = next_listener; visited < NET_TCP_LISTENERS && accept_credit >= 1;
 	     visited++, i = (i + 1) % NET_TCP_LISTENERS)
 	{
-		if (listeners[i].socket != INVALID_SOCKET && FD_ISSET(listeners[i].socket, reads))
+		net_tcp_listener_t *listener = &listeners[i];
+		short events = NET_PollEvents(poll, listener->poll_index);
+
+		if (events & POLLNVAL)
 		{
-			NET_TCP_Accept(&listeners[i]);
+			listener->socket = INVALID_SOCKET;
+			listener->listen_retry_at = Sys_DoubleTime() + NET_TCP_LISTEN_RETRY_SECONDS;
+		}
+		else if (events & (NET_POLL_READ | POLLERR | POLLHUP))
+		{
+			NET_TCP_Accept(listener);
 			next_listener = (i + 1) % NET_TCP_LISTENERS;
 		}
 	}
