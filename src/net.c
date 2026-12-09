@@ -494,6 +494,45 @@ void Netchan_OutOfBandPrint(int s, const net_addr_t *adr, const char *format, ..
 
 //=============================================================================
 
+static const char *NET_InitIPv6(const char *address, unsigned short listen_port)
+{
+	net_addr_t local;
+	int socket6;
+	qbool wildcard;
+
+	if (!listen_port)
+	{
+		net_addr_t ipv4;
+		socklen_t address_size = sizeof(ipv4.v4);
+
+		if (getsockname(net_socket, &ipv4.sa, &address_size) == SOCKET_ERROR)
+			return "could not get the assigned IPv4 port";
+		listen_port = NET_GetPort(&ipv4);
+	}
+
+	if (!NET_ParseNumericAddress(address, &local) || local.sa.sa_family != AF_INET6)
+		return "invalid IPv6 bind address";
+	NET_SetPort(&local, listen_port);
+	socket6 = NET_UDP_OpenSocket(AF_INET6, &local);
+	if (socket6 == INVALID_SOCKET)
+		return "failed to initialize IPv6 socket";
+
+	wildcard = IN6_IS_ADDR_UNSPECIFIED(&local.v6.sin6_addr);
+	if (wildcard && !NET_EnableIPv6PacketInfo(socket6))
+	{
+		int error = qerrno;
+
+		closesocket(socket6);
+		Sys_Printf("NET_Init: could not enable IPv6 packet information: %i\n", error);
+		return "could not enable IPv6 packet information";
+	}
+
+	net_socket6 = socket6;
+	net_ipv6_pktinfo = wildcard;
+	Sys_Printf("qwfwd: listening on [%s]:%u\n", address, (unsigned int)listen_port);
+	return NULL;
+}
+
 /*
 ====================
 NET_Init
@@ -505,7 +544,8 @@ void NET_Init (void)
 	char port[64] = {0};
 	net_addr_t local;
 	unsigned short listen_port;
-	cvar_t *net_ip6 = Cvar_Get("net_ip6", "", CVAR_NOSET);
+	const char *ip6 = Cvar_Get("net_ip6", "auto", CVAR_NOSET)->string;
+	const qbool auto_ipv6 = !strcmp(ip6, "auto");
 
 	snprintf(port, sizeof(port), "%d", 	ps.params.port ? ps.params.port : QWFWD_DEFAULT_PORT);
 
@@ -528,28 +568,18 @@ void NET_Init (void)
 	if (net_socket == INVALID_SOCKET)
 		Sys_Error("NET_Init: failed to initialize IPv4 socket");
 
-	if (*net_ip6->string)
+	if (auto_ipv6)
+		ip6 = local.v4.sin_addr.s_addr == htonl(INADDR_ANY) ? "::" : "";
+	if (*ip6)
 	{
-		if (!listen_port)
+		const char *error = NET_InitIPv6(ip6, listen_port);
+
+		if (error)
 		{
-			socklen_t address_size = sizeof(local.v4);
-			if (getsockname(net_socket, &local.sa, &address_size) == SOCKET_ERROR)
-				Sys_Error("NET_Init: couldn't get the assigned IPv4 port");
-			listen_port = NET_GetPort(&local);
+			if (!auto_ipv6)
+				Sys_Error("NET_Init: %s [%s]", error, ip6);
+			Sys_Printf("qwfwd: IPv6 auto unavailable (%s), continuing with IPv4\n", error);
 		}
-		if (!NET_ParseNumericAddress(net_ip6->string, &local) || local.sa.sa_family != AF_INET6)
-			Sys_Error("NET_Init: invalid IPv6 bind address %s", net_ip6->string);
-		NET_SetPort(&local, listen_port);
-		net_socket6 = NET_UDP_OpenSocket(AF_INET6, &local);
-		if (net_socket6 == INVALID_SOCKET)
-			Sys_Error("NET_Init: failed to initialize IPv6 socket");
-		if (IN6_IS_ADDR_UNSPECIFIED(&local.v6.sin6_addr))
-		{
-			if (!NET_EnableIPv6PacketInfo(net_socket6))
-				Sys_Error("NET_Init: could not enable IPv6 packet information: %i", qerrno);
-			net_ipv6_pktinfo = true;
-		}
-		Sys_Printf("qwfwd: listening on [%s]:%u\n", net_ip6->string, (unsigned int)listen_port);
 	}
 
 	// init the message buffer
