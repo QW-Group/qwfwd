@@ -132,15 +132,12 @@ DWORD WINAPI FWD_proc(void *lpParameter)
 	city			= Cvar_Get("city",		"", CVAR_SERVERINFO);
 	coords			= Cvar_Get("coords",		"", CVAR_SERVERINFO);
 
-	sv_pathprobe_enable = Cvar_Get("sv_pathprobe_enable", "1", 0);
-	sv_pathprobe_count  = Cvar_Get("sv_pathprobe_count",  "64", 0);
-	sv_pathprobe_delay  = Cvar_Get("sv_pathprobe_delay",  "1000", 0);
-
 	// register basic commands
 	Cmd_AddCommand("quit", Cmd_Quit_f);
 	Cmd_AddCommand("serverinfo", SV_Serverinfo_f);
 
 	Whitelist_Init();
+	PathProbe_Init();
 
 #ifdef _WIN32
 	{
@@ -161,7 +158,8 @@ DWORD WINAPI FWD_proc(void *lpParameter)
 	NET_Init();				// init network
 	NET_DNS_Init();
 	FWD_Init();				// init peers
-	QRY_Init();				// init query 
+	QRY_Init();				// init query
+	NET_TCP_Init();
 
 	ps.initialized = true;
 
@@ -176,6 +174,7 @@ DWORD WINAPI FWD_proc(void *lpParameter)
 		if (reload)
 		{
 			Cmd_WhitelistPurge_f();
+			PathProbe_Clear();
 			Cbuf_InsertText("exec qwfwd.cfg\n");
 			Cbuf_Execute();
 			reload = false;
@@ -188,6 +187,8 @@ DWORD WINAPI FWD_proc(void *lpParameter)
 		SV_CleanBansIPList();	// Periodically check is it time to remove some bans.
 	}
 
+	NET_TCP_Shutdown();
+	FWD_Shutdown();
 	NET_DNS_Shutdown();
 	Cmd_DeInit();		// this is optional, but helps me check memory leaks
 	Cvar_DeInit();		// this is optional, but helps me check memory leaks

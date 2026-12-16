@@ -25,11 +25,6 @@
 
 #ifdef _WIN32
 
-#ifndef FD_SETSIZE
-// Allow at least the default 128 peers and both UDP listeners.
-#define FD_SETSIZE 256
-#endif
-
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <conio.h>
@@ -67,6 +62,7 @@
 
 #else
 
+#include <poll.h>
 #include <sys/time.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
@@ -75,7 +71,6 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
-#include <poll.h>
 #include <unistd.h>
 #include <syslog.h>
 #include <pthread.h>
@@ -87,12 +82,30 @@
 #endif
 
 #ifdef _WIN32
-#define qpoll WSAPoll
+typedef SOCKET net_socket_t;
 typedef WSAPOLLFD net_pollfd_t;
+#define NET_POLL_READ POLLRDNORM
+#define NET_POLL_WRITE POLLWRNORM
 #else
-#define qpoll poll
+typedef int net_socket_t;
 typedef struct pollfd net_pollfd_t;
+#define NET_POLL_READ POLLIN
+#define NET_POLL_WRITE POLLOUT
 #endif
+
+typedef struct
+{
+	net_pollfd_t *fds;
+	size_t count;
+	size_t capacity;
+} net_poll_t;
+
+#define NET_POLL_NONE ((size_t)-1)
+
+static inline short NET_PollEvents(const net_poll_t *poll, size_t index)
+{
+	return index == NET_POLL_NONE ? 0 : poll->fds[index].revents;
+}
 
 #ifndef INVALID_SOCKET
 	#define INVALID_SOCKET -1
@@ -152,9 +165,7 @@ typedef enum
 typedef enum
 {
 	ps_drop,		// we should drop this peer soon
-	ps_pingprobe,	// probing source ports
 	ps_challenge,	// peer getting a challenge
-	ps_connecting,	// challenge done, waiting for connection ack
 	ps_connected	// peer fully connected
 } peer_state_t;
 
@@ -174,19 +185,6 @@ typedef struct
 
 #define NET_ADDRSTRLEN 80
 
-#define MAX_PING_PROBES 64
-#define PROBE_SAMPLES_COUNT 3
-
-typedef struct {
-  int s;
-  double send_time;
-  double rtt;
-  int samples_sent;
-  int samples_received;
-  short revents;				// poll() result for this probe socket, see FWD_network_update()
-} probe_t;
-
-
 typedef struct peer
 {
 	time_t last;					// socket timeout helper
@@ -202,18 +200,14 @@ typedef struct peer
 	int qport;						// qport
 	net_addr_t from;				// client addr
 	net_addr_t to;					// remote addr
-	int client_socket;				// listener used to reach the client
-	int s;							// socket, used for connection to remote host
+	net_socket_t client_socket;		// listener used to reach the client
+	net_socket_t s;					// socket, used for connection to remote host
+	size_t poll_index;
+	struct pathprobe *probe;		// only during QW source port selection
 	peer_state_t ps;				// peer state
 	qbool connect_pending;			// pause the old route while resolving the new one
 	protocol_t	proto;				// which protocol we use
-	short revents;					// poll() result for 's', see FWD_network_update()
 	struct peer *next;				// next peer in linked list
-
-	// pingprobe
-	probe_t probes[MAX_PING_PROBES];
-	int num_probes;
-	double probe_start_time;
 } peer_t;
 
 // used for passing params for thread
@@ -280,7 +274,6 @@ extern proxy_static_t ps;
 
 extern cvar_t *developer, *maxclients, *hostname;
 extern cvar_t *hostport, *countrycode, *city, *coords;
-extern cvar_t *sv_pathprobe_enable, *sv_pathprobe_count, *sv_pathprobe_delay;
 
 //
 // token.c
@@ -319,14 +312,14 @@ qbool			FS_SafePath(const char *in);
 extern	peer_t		*peers;
 
 peer_t		*FWD_peer_by_addr(const net_addr_t *from);
-peer_t		*FWD_peer_new(const net_addr_t *to, const net_addr_t *from, int client_socket, const char *userinfo, int qport, protocol_t proto);
+peer_t		*FWD_peer_new(const net_addr_t *to, const net_addr_t *from, net_socket_t client_socket, const char *userinfo, int qport, protocol_t proto);
 void		FWD_update_peers(void);
-void		FWD_PeerStartProbing(peer_t *p);
 
 int			FWD_peers_count(void);
 qbool			FWD_peers_full(void);
 
 void		FWD_Init(void);
+void		FWD_Shutdown(void);
 
 //
 // msg.c
@@ -428,7 +421,7 @@ double			max( double a, double b );
 double			bound( double a, double b, double c );
 
 // handle keyboard input
-void			Sys_ReadSTDIN(proxy_static_t *cluster, fd_set socketset);
+void			Sys_ReadSTDIN(proxy_static_t *cluster, qbool ready);
 
 double			Sys_DoubleTime (void);
 
@@ -438,15 +431,17 @@ double			Sys_DoubleTime (void);
 
 extern	cvar_t			*net_ip, *net_port;
 
-extern	int			net_socket;
-extern	int			net_socket6;
-extern	net_addr_t	net_from;
-extern	int			net_from_socket;
+extern	net_socket_t	net_socket;
+extern	net_socket_t	net_socket6;
+extern	net_addr_t		net_from;
+extern	net_socket_t	net_from_socket;
 extern	sizebuf_t		net_message;
 
-int				NET_GetPacket(int s, sizebuf_t *msg);
-void				NET_SendPacket(int s, int length, const void *data, const net_addr_t *to);
-int				NET_UDP_OpenSocket(int family, const net_addr_t *local);
+int					NET_GetPacket(net_socket_t s, sizebuf_t *msg);
+void				NET_SendPacket(net_socket_t s, int length, const void *data, const net_addr_t *to);
+net_socket_t		NET_UDP_OpenSocket(int family, const net_addr_t *local);
+size_t				NET_PollAdd(net_poll_t *poll, net_socket_t socket, short events);
+int					NET_PollWait(const net_poll_t *poll, int timeout_us);
 qbool				NET_ParseIPv4(const char *host, struct in_addr *address);
 qbool				NET_SplitHostPort(char *host, const char **port);
 qbool				NET_ParseNumericAddress(const char *host, net_addr_t *address);
@@ -462,10 +457,19 @@ qbool				NET_CompareAddress(const net_addr_t *a, const net_addr_t *b);
 // return true if adresses equal (does not compare ports)
 qbool				NET_CompareBaseAddress(const net_addr_t *a, const net_addr_t *b);
 
-void				Netchan_OutOfBand(int s, const net_addr_t *adr, int length, byte *data);
-void				Netchan_OutOfBandPrint(int s, const net_addr_t *adr, const char *format, ...);
+void				Netchan_OutOfBand(net_socket_t s, const net_addr_t *adr, int length, byte *data);
+void				Netchan_OutOfBandPrint(net_socket_t s, const net_addr_t *adr, const char *format, ...);
 
 void				NET_Init(void);
+
+//
+// net_tcp.c
+//
+
+void				NET_TCP_Init(void);
+void				NET_TCP_Shutdown(void);
+int					NET_TCP_Poll(net_poll_t *poll, int timeout_us);
+void				NET_TCP_Service(const net_poll_t *poll);
 
 //
 // dns.c
@@ -487,6 +491,22 @@ qbool				NET_DNS_Resolve(const char *host, int family, net_dns_callback_t callba
 
 qbool				SV_ConnectionlessPacket (void);
 void				SVC_CancelConnectForRoute(peer_t *p);
+
+//
+// svc_tcp.c
+//
+
+typedef struct svc_tcp_response_s
+{
+	const byte *data;
+	size_t size;
+	void (*release)(struct svc_tcp_response_s *response);
+} svc_tcp_response_t;
+
+// Parses one complete command without its newline and returns a response
+// reference, or NULL if the command is rejected.
+svc_tcp_response_t	*SVC_TCP_Request(const char *request, size_t length, double now);
+void				SVC_TCP_ReleaseResponse(svc_tcp_response_t *response);
 
 //
 // clc.c
@@ -519,6 +539,13 @@ void				Info_SetValueForKeyEx (char *s, const char *key, const char *value, unsi
 #define MAX_SV_FILTERS_PER_FAMILY 16
 #define MAX_SV_FILTERS (2 * MAX_SV_FILTERS_PER_FAMILY)
 
+#define MAX_SERVERS_IPV4 3200
+#define MAX_SERVERS_IPV6 2048
+
+#define QRY_PINGSTATUS_V2_VERSION 2
+#define QRY_PINGSTATUS_V2_HEADER_SIZE 11
+#define QRY_PINGSTATUS_V2_MAX_SIZE (QRY_PINGSTATUS_V2_HEADER_SIZE + MAX_SERVERS_IPV4 * 9 + MAX_SERVERS_IPV6 * 21)
+
 void				QRY_Init(void);
 void				QRY_Frame(void);
 int					QRY_ProbeTimeoutUs(int max_usec);
@@ -527,6 +554,8 @@ qbool				QRY_SV_PingReply(void);
 qbool				QRY_IsExtendedMasterReply(const byte *packet, size_t length);
 qbool				QRY_HandleMasterReply(void);
 void				SVC_QRY_PingStatus(void);
+svc_tcp_response_t	*QRY_DisabledPingStatusV2(void);
+size_t				QRY_BuildPingStatusV2(byte *packet, double now);
 
 //
 // huff.c
@@ -549,6 +578,14 @@ void				Ban_Init(void);
 void				SV_CleanBansIPList(void);
 // Return true if add is banned.
 qbool				SV_IsBanned (const net_addr_t *addr);
+
+// QW source port selection.
+void PathProbe_Init(void);
+void PathProbe_Clear(void);
+qbool PathProbe_Start(peer_t *p);
+void PathProbe_Cancel(peer_t *p);
+int PathProbe_Poll(peer_t *p, net_poll_t *poll, int timeout_us);
+void PathProbe_Service(peer_t *p, const net_poll_t *poll);
 
 // Whitelist system.
 void Whitelist_Init(void);

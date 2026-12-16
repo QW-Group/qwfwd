@@ -26,17 +26,24 @@ name is only resolvable through Avahi, use its IP address or add an entry to
 
 ## IPv6 game forwarding
 
-Use `set net_ip6 "::"` in `qwfwd.cfg` to listen on all IPv6 addresses
-alongside IPv4 on the same `net_port`. qwfwd replies from the address the
-client reached. Set `net_ip6` to a specific IPv6 address to bind only that
-address, or leave it empty to disable the IPv6 listener. The existing
-`net_ip` and positional bind address still configure IPv4.
+By default, `net_ip6 "auto"` tries to listen on all IPv6 addresses on the same
+game port when the IPv4 bind address is `0.0.0.0`. If IPv6 is unavailable,
+qwfwd logs the reason and continues on IPv4. With a specific IPv4 bind address,
+`auto` listens only on IPv4.
 
-A client can forward to a game server of either address family. Use
-`[2001:db8::1]:27500` in `prx` for an IPv6 literal with a port. For
-hostnames, the resolver honors the hosts file and DNS search order. For
-each DNS name it tries A first and queries AAAA only if it gets no IPv4
-address. The destination family is independent of the listener settings.
+Use `set net_ip6 "::"` in `qwfwd.cfg` to explicitly listen on all IPv6
+addresses, or set a specific IPv6 address to bind only that address. An explicit
+IPv6 bind must succeed for qwfwd to start. Set `net_ip6 ""` to accept incoming
+requests only over IPv4. A client connected to qwfwd over IPv4 can still reach
+an IPv6 game server if the machine running qwfwd has IPv6 connectivity to that
+server. qwfwd uses a separate IPv6 UDP socket per client to exchange game
+traffic with the server.
+qwfwd replies from the address the client reached. The existing `net_ip` and
+positional bind address configure IPv4.
+
+Use `[2001:db8::1]:27500` in `prx` for an IPv6 literal with a port. For
+hostnames, the resolver honors the hosts file and DNS search order. For each DNS
+name it tries A first and queries AAAA only if it gets no IPv4 address.
 
 `whitelistadd`, `whitelistremove`, `addip`, and `removeip` accept IPv6
 literals. An IPv6 ban matches a single address. Existing IPv4 wildcard bans
@@ -86,56 +93,54 @@ force CMake generator to be unix makefiles
 build QWFWD for ``linux-amd64`` version, you can provide
 any platform combinations.
 
-## Source-port probing
+## Optional QuakeWorld source port selection
 
-PathProbe tests UDP source ports on the proxy and keeps the socket with the
-lowest valid ping RTT, using the same minimum-RTT selection principle as
-ezQuake. Configure it in `qwfwd.cfg`:
-
-```
-sv_pathprobe_enable 1
-sv_pathprobe_count 64
-sv_pathprobe_delay 1000
-```
-
-`sv_pathprobe_count` defaults to 64 and is clamped to 1–64 candidates, including
-the existing source port. Additional sockets are only opened while the shared
-active probe count is below 64; existing sockets can still be tested when that
-limit is reached. Concurrent connections can therefore get fewer candidates
-than requested. Each candidate gets
-up to three ping requests, one outstanding request at a time. Selection waits
-for all three valid replies per candidate or the overall deadline.
-`sv_pathprobe_delay` is that deadline in milliseconds, not a delay between
-requests; nonpositive values use 1000 ms and values above 10000 are capped.
-At the deadline, candidates with fewer replies remain eligible; the output
-reports the winning candidate's actual reply count. With no valid replies,
-the original socket is retained.
-
-Only a one-byte `A2A_ACK` from the target IP and port counts as a reply. Queued
-duplicates are drained before sending the next request. QW's ACK carries no
-request identifier, so a delayed duplicate arriving after the next request
-cannot be distinguished from its reply.
-
-Example output (illustrative):
+PathProbe is off by default. It runs only when the proxy operator enables it,
+the client sends `setinfo pathprobe 1`, and the resolved next hop matches an
+explicit IP address **and UDP port**. Only list servers whose operators agree
+to these measurements. Replace the documentation addresses below with your
+own endpoints in `qwfwd.cfg`.
 
 ```
-[qwfwd] Source port 48327: min proxy-server RTT 11.52 ms (3/3 replies, 32 ports)
+set sv_pathprobe_enable 1
+pathprobe_add 192.0.2.10:27500
+pathprobe_add [2001:db8::10]:27500
+set sv_pathprobe_count 4
+set sv_pathprobe_delay 250
 ```
 
-This is the minimum measured **proxy-to-server round-trip time**, excluding
-the client-to-proxy path. It is not the in-game scoreboard ping. The displayed
-source port is the socket's local UDP port; NAT may translate it externally.
-The selected socket stays open for the connection.
+The PathProbe list is separate from the forwarding whitelist. An empty list
+disables measurement. `pathprobe_clear` empties the list and SIGHUP rebuilds
+it from the config. Normal bans and forwarding restrictions still apply.
+A missing permission, an exhausted budget, or a client without the exact
+opt-in uses the normal handshake. Quake III connections never use PathProbe.
 
-Probing is enabled by default for QW. A client can opt out with
-`setinfo pathprobe 0`; `sv_pathprobe_enable 0` disables it for everyone.
-It is disabled for non-QW protocols.
+- The count includes the original socket and is clamped to 1–8. Up to 32
+  candidates can be active across connections. Each candidate gets at most
+  three sequential pings. The proxy limits these pings to 24 per destination
+  IP across ports and 96 overall in any rolling second.
+- The delay is a hard measurement deadline in milliseconds (default 250,
+  maximum 1000, nonpositive values use the default). Once one candidate has
+  three replies, the remaining candidates have at most 25 ms to finish.
+  Selection ends sooner if all candidates finish.
+- More replies win. Ties use the lowest observed RTT, then candidate order.
+  With no valid replies the proxy keeps the original socket. A destination
+  change discards the old measurements.
+- Only a one-byte `A2A_ACK` from the exact target counts. Queued duplicates
+  are drained before another request. A delayed duplicate can still resemble
+  a fresh reply because the protocol has no request ID.
 
-Run the local UDP regression tests against a built binary with:
+The selected socket carries the connection. For example:
 
 ```
-python3 tests/pathprobe.py build/qwfwd
+[qwfwd] Source port 48327: min proxy-server RTT 11.52 ms (3/3 replies, 4 ports)
 ```
+
+This reports the proxy's local UDP port and the minimum measured RTT to the
+next hop. NAT may translate the port. The client-to-proxy path and game
+processing time are outside this measurement.
+
+Run the loopback tests with `python3 tests/pathprobe.py build/qwfwd`.
 
 ## Versioning
 

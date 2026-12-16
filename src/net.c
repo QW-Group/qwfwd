@@ -19,10 +19,10 @@ static qbool net_ipv6_pktinfo;
 cvar_t				*net_ip;
 cvar_t				*net_port;
 
-int					net_socket;
-int					net_socket6 = INVALID_SOCKET;
+net_socket_t		net_socket;
+net_socket_t		net_socket6 = INVALID_SOCKET;
 net_addr_t			net_from;
-int					net_from_socket;
+net_socket_t		net_from_socket;
 sizebuf_t			net_message;
 static byte			net_message_buffer[65536]; // See NET_GetPacket for the normal game packet limit.
 
@@ -50,7 +50,7 @@ typedef union
 	byte data[NET_CMSG_SPACE(sizeof(struct in6_pktinfo))];
 } net_pktinfo_control_t;
 
-static qbool NET_EnableIPv6PacketInfo(int s)
+static qbool NET_EnableIPv6PacketInfo(net_socket_t s)
 {
 	int enable = 1;
 #ifdef _WIN32
@@ -66,7 +66,7 @@ static qbool NET_EnableIPv6PacketInfo(int s)
 #endif
 }
 
-static int NET_RecvIPv6Packet(int s, byte *data, int capacity, struct sockaddr_storage *from,
+static int NET_RecvIPv6Packet(net_socket_t s, byte *data, int capacity, struct sockaddr_storage *from,
                              struct in6_pktinfo *pktinfo)
 {
 	net_pktinfo_control_t control;
@@ -119,7 +119,7 @@ static int NET_RecvIPv6Packet(int s, byte *data, int capacity, struct sockaddr_s
 	return received;
 }
 
-int NET_GetPacket(int s, sizebuf_t *msg)
+int NET_GetPacket(net_socket_t s, sizebuf_t *msg)
 {
 	int ret;
 	int capacity = msg->maxsize;
@@ -183,7 +183,7 @@ int NET_GetPacket(int s, sizebuf_t *msg)
 
 //=============================================================================
 
-static int NET_SendIPv6Packet(int s, int length, const void *data, const net_addr_t *to)
+static int NET_SendIPv6Packet(net_socket_t s, int length, const void *data, const net_addr_t *to)
 {
 	net_pktinfo_control_t control = {0};
 	net_cmsghdr_t *cmsg;
@@ -230,7 +230,7 @@ static int NET_SendIPv6Packet(int s, int length, const void *data, const net_add
 #endif
 }
 
-void NET_SendPacket(int s, int length, const void *data, const net_addr_t *to)
+void NET_SendPacket(net_socket_t s, int length, const void *data, const net_addr_t *to)
 {
 	socklen_t addrlen = to->sa.sa_family == AF_INET6 ? sizeof(to->v6) : sizeof(to->v4);
 	int result;
@@ -254,9 +254,9 @@ void NET_SendPacket(int s, int length, const void *data, const net_addr_t *to)
 
 //=============================================================================
 
-int NET_UDP_OpenSocket(int family, const net_addr_t *local)
+net_socket_t NET_UDP_OpenSocket(int family, const net_addr_t *local)
 {
-	int s = socket(family, SOCK_DGRAM, IPPROTO_UDP);
+	net_socket_t s = socket(family, SOCK_DGRAM, IPPROTO_UDP);
 	unsigned long nonblocking = 1;
 	int ipv6_only = 1;
 
@@ -297,6 +297,57 @@ int NET_UDP_OpenSocket(int family, const net_addr_t *local)
 	}
 
 	return s;
+}
+
+size_t NET_PollAdd(net_poll_t *poll, net_socket_t socket, short events)
+{
+	net_pollfd_t *fd;
+	size_t index;
+
+	if (socket == INVALID_SOCKET)
+		return NET_POLL_NONE;
+
+	if (poll->count == poll->capacity)
+	{
+		size_t capacity = poll->capacity ? poll->capacity * 2 : 128;
+		if (capacity < poll->capacity || capacity > (size_t)-1 / sizeof(*fd))
+			Sys_Error("NET_PollAdd: too many sockets");
+
+		fd = realloc(poll->fds, capacity * sizeof(*fd));
+		if (!fd)
+			Sys_Error("NET_PollAdd: out of memory");
+		poll->fds = fd;
+		poll->capacity = capacity;
+	}
+
+	index = poll->count++;
+	fd = &poll->fds[index];
+	fd->fd = socket;
+	fd->events = events;
+	fd->revents = 0;
+	return index;
+}
+
+int NET_PollWait(const net_poll_t *poll_set, int timeout_us)
+{
+	// Round up so a sub-millisecond deadline does not turn into a busy loop.
+	int timeout_ms = (timeout_us + 999) / 1000;
+	int result;
+#ifdef _WIN32
+	const int interrupted = WSAEINTR;
+	result = WSAPoll(poll_set->fds, (ULONG)poll_set->count, timeout_ms);
+#else
+	const int interrupted = EINTR;
+	result = poll(poll_set->fds, (nfds_t)poll_set->count, timeout_ms);
+#endif
+
+	if (result == SOCKET_ERROR)
+	{
+		int error = qerrno;
+		if (error != interrupted)
+			Sys_Printf("NET_PollWait: socket wait failed (%i)\n", error);
+	}
+	return result;
 }
 
 qbool NET_ParseIPv4(const char *host, struct in_addr *address)
@@ -442,7 +493,7 @@ Netchan_OutOfBand
 Sends an out-of-band datagram
 ================
 */
-void Netchan_OutOfBand(int s, const net_addr_t *adr, int length, byte *data)
+void Netchan_OutOfBand(net_socket_t s, const net_addr_t *adr, int length, byte *data)
 {
 	sizebuf_t send1;
 	byte send_buf[MAX_MSGLEN + PACKET_HEADER];
@@ -471,7 +522,7 @@ Netchan_OutOfBandPrint
 Sends a text message in an out-of-band datagram
 ================
 */
-void Netchan_OutOfBandPrint(int s, const net_addr_t *adr, const char *format, ...)
+void Netchan_OutOfBandPrint(net_socket_t s, const net_addr_t *adr, const char *format, ...)
 {
 	char string[MAX_MSGLEN + PACKET_HEADER]; // string size should be somehow linked with Netchan_OutOfBand()
 	va_list argptr;
@@ -485,6 +536,45 @@ void Netchan_OutOfBandPrint(int s, const net_addr_t *adr, const char *format, ..
 
 //=============================================================================
 
+static const char *NET_InitIPv6(const char *address, unsigned short listen_port)
+{
+	net_addr_t local;
+	net_socket_t socket6;
+	qbool wildcard;
+
+	if (!listen_port)
+	{
+		net_addr_t ipv4;
+		socklen_t address_size = sizeof(ipv4.v4);
+
+		if (getsockname(net_socket, &ipv4.sa, &address_size) == SOCKET_ERROR)
+			return "could not get the assigned IPv4 port";
+		listen_port = NET_GetPort(&ipv4);
+	}
+
+	if (!NET_ParseNumericAddress(address, &local) || local.sa.sa_family != AF_INET6)
+		return "invalid IPv6 bind address";
+	NET_SetPort(&local, listen_port);
+	socket6 = NET_UDP_OpenSocket(AF_INET6, &local);
+	if (socket6 == INVALID_SOCKET)
+		return "failed to initialize IPv6 socket";
+
+	wildcard = IN6_IS_ADDR_UNSPECIFIED(&local.v6.sin6_addr);
+	if (wildcard && !NET_EnableIPv6PacketInfo(socket6))
+	{
+		int error = qerrno;
+
+		closesocket(socket6);
+		Sys_Printf("NET_Init: could not enable IPv6 packet information: %i\n", error);
+		return "could not enable IPv6 packet information";
+	}
+
+	net_socket6 = socket6;
+	net_ipv6_pktinfo = wildcard;
+	Sys_Printf("qwfwd: listening on [%s]:%u\n", address, (unsigned int)listen_port);
+	return NULL;
+}
+
 /*
 ====================
 NET_Init
@@ -496,7 +586,8 @@ void NET_Init (void)
 	char port[64] = {0};
 	net_addr_t local;
 	unsigned short listen_port;
-	cvar_t *net_ip6 = Cvar_Get("net_ip6", "", CVAR_NOSET);
+	const char *ip6 = Cvar_Get("net_ip6", "auto", CVAR_NOSET)->string;
+	const qbool auto_ipv6 = !strcmp(ip6, "auto");
 
 	snprintf(port, sizeof(port), "%d", 	ps.params.port ? ps.params.port : QWFWD_DEFAULT_PORT);
 
@@ -519,28 +610,18 @@ void NET_Init (void)
 	if (net_socket == INVALID_SOCKET)
 		Sys_Error("NET_Init: failed to initialize IPv4 socket");
 
-	if (*net_ip6->string)
+	if (auto_ipv6)
+		ip6 = local.v4.sin_addr.s_addr == htonl(INADDR_ANY) ? "::" : "";
+	if (*ip6)
 	{
-		if (!listen_port)
+		const char *error = NET_InitIPv6(ip6, listen_port);
+
+		if (error)
 		{
-			socklen_t address_size = sizeof(local.v4);
-			if (getsockname(net_socket, &local.sa, &address_size) == SOCKET_ERROR)
-				Sys_Error("NET_Init: couldn't get the assigned IPv4 port");
-			listen_port = NET_GetPort(&local);
+			if (!auto_ipv6)
+				Sys_Error("NET_Init: %s [%s]", error, ip6);
+			Sys_Printf("qwfwd: IPv6 auto unavailable (%s), continuing with IPv4\n", error);
 		}
-		if (!NET_ParseNumericAddress(net_ip6->string, &local) || local.sa.sa_family != AF_INET6)
-			Sys_Error("NET_Init: invalid IPv6 bind address %s", net_ip6->string);
-		NET_SetPort(&local, listen_port);
-		net_socket6 = NET_UDP_OpenSocket(AF_INET6, &local);
-		if (net_socket6 == INVALID_SOCKET)
-			Sys_Error("NET_Init: failed to initialize IPv6 socket");
-		if (IN6_IS_ADDR_UNSPECIFIED(&local.v6.sin6_addr))
-		{
-			if (!NET_EnableIPv6PacketInfo(net_socket6))
-				Sys_Error("NET_Init: could not enable IPv6 packet information: %i", qerrno);
-			net_ipv6_pktinfo = true;
-		}
-		Sys_Printf("qwfwd: listening on [%s]:%u\n", net_ip6->string, (unsigned int)listen_port);
 	}
 
 	// init the message buffer

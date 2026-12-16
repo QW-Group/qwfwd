@@ -188,7 +188,8 @@ static qbool CheckUserinfo( char *userinfobuf, unsigned int bufsize, char *useri
 typedef struct
 {
 	net_addr_t from;
-	int socket, port, qport, challenge;
+	net_socket_t socket;
+	int port, qport, challenge;
 	protocol_t proto;
 	char host[MAX_PRX_HOST];
 	char userinfo[MAX_INFO_STRING];
@@ -227,30 +228,10 @@ static void SVC_FinishConnect(connect_request_t *request, const net_addr_t *addr
 
 	strlcpy(p->prx_host, request->host, sizeof(p->prx_host));
 
-	// The cvar is the server-wide default; a client may opt out per
-	// connection with a "pathprobe" userinfo key. It stays a kill switch:
-	// when disabled no client can turn probing back on.
-	// Q3 does not support this probe method.
-	if (sv_pathprobe_enable->integer && request->proto == pr_qw)
-	{
-		char val[64];
-
-		Info_ValueForKey(request->userinfo, "pathprobe", val, sizeof(val));
-		if (!val[0] || atoi(val))
-		{
-			if (p->ps == ps_challenge)
-				FWD_PeerStartProbing(p);
-			else if (p->ps == ps_pingprobe)
-				Sys_DPrintf("Peer already probing, ignoring duplicate connect\n");
-			else
-				Sys_DPrintf("Peer reused, skipping probe (state %d)\n", p->ps);
-		}
-	}
-
 	if (request->proto == pr_qw)
 	{
-		// A probing peer gets its S2C_CONNECTION when the probe completes.
-		if (p->ps != ps_pingprobe)
+		p->connect = 0;
+		if (!PathProbe_Start(p))
 			Netchan_OutOfBandPrint(request->socket, &request->from, "%c", S2C_CONNECTION);
 	}
 	else if (p->ps == ps_connected)
