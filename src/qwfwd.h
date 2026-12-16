@@ -203,6 +203,7 @@ typedef struct peer
 	net_socket_t client_socket;		// listener used to reach the client
 	net_socket_t s;					// socket, used for connection to remote host
 	size_t poll_index;
+	struct pathprobe *probe;		// only during QW source port selection
 	peer_state_t ps;				// peer state
 	qbool connect_pending;			// pause the old route while resolving the new one
 	protocol_t	proto;				// which protocol we use
@@ -577,6 +578,14 @@ void				Ban_Init(void);
 void				SV_CleanBansIPList(void);
 // Return true if add is banned.
 qbool				SV_IsBanned (const net_addr_t *addr);
+
+// QW source port selection.
+void PathProbe_Init(void);
+void PathProbe_Clear(void);
+qbool PathProbe_Start(peer_t *p);
+void PathProbe_Cancel(peer_t *p);
+int PathProbe_Poll(peer_t *p, net_poll_t *poll, int timeout_us);
+void PathProbe_Service(peer_t *p, const net_poll_t *poll);
 
 // Whitelist system.
 void Whitelist_Init(void);

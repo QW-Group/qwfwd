@@ -230,7 +230,9 @@ static void SVC_FinishConnect(connect_request_t *request, const net_addr_t *addr
 
 	if (request->proto == pr_qw)
 	{
-		Netchan_OutOfBandPrint(request->socket, &request->from, "%c", S2C_CONNECTION);
+		p->connect = 0;
+		if (!PathProbe_Start(p))
+			Netchan_OutOfBandPrint(request->socket, &request->from, "%c", S2C_CONNECTION);
 	}
 	else if (p->ps == ps_connected)
 	{

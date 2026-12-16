@@ -7,6 +7,7 @@
 #include "qwfwd.h"
 
 #ifndef _WIN32
+#include <sys/resource.h>
 #define DWORD unsigned int
 #define WINAPI
 #endif
@@ -137,6 +138,7 @@ DWORD WINAPI FWD_proc(void *lpParameter)
 	Cmd_AddCommand("serverinfo", SV_Serverinfo_f);
 
 	Whitelist_Init();
+	PathProbe_Init();
 
 #ifdef _WIN32
 	{
@@ -173,6 +175,7 @@ DWORD WINAPI FWD_proc(void *lpParameter)
 		if (reload)
 		{
 			Cmd_WhitelistPurge_f();
+			PathProbe_Clear();
 			Cbuf_InsertText("exec qwfwd.cfg\n");
 			Cbuf_Execute();
 			reload = false;
@@ -194,6 +197,21 @@ DWORD WINAPI FWD_proc(void *lpParameter)
 	return 0;
 }
 
+#ifndef _WIN32
+// PathProbe can hold thousands of candidate sockets at once, and the soft
+// descriptor limit is often 1024. Raise it as far as the hard limit allows.
+static void RaiseFileLimit(void)
+{
+	const rlim_t want = 8192;
+	struct rlimit rl;
+
+	if (getrlimit(RLIMIT_NOFILE, &rl) || rl.rlim_cur >= want)
+		return;
+	rl.rlim_cur = (rl.rlim_max == RLIM_INFINITY || rl.rlim_max > want) ? want : rl.rlim_max;
+	setrlimit(RLIMIT_NOFILE, &rl);
+}
+#endif
+
 int main(int _argc, char *_argv[])
 {
 	fwd_params_t params;
@@ -214,6 +232,7 @@ int main(int _argc, char *_argv[])
 
 	#ifndef _WIN32
 	signal(SIGHUP, sighup_handler);
+	RaiseFileLimit();
 	#endif
 
 	srand((unsigned) time (NULL));
