@@ -93,47 +93,54 @@ force CMake generator to be unix makefiles
 build QWFWD for ``linux-amd64`` version, you can provide
 any platform combinations.
 
-## Optional QuakeWorld source port selection
+## PathProbe: source port selection
 
-PathProbe is off by default. It runs only when the proxy operator enables it,
-the client sends `setinfo pathprobe 1`, and the resolved next hop matches an
-explicit IP address **and UDP port**. Only list servers whose operators agree
-to these measurements. Replace the documentation addresses below with your
-own endpoints in `qwfwd.cfg`.
+Different UDP source ports can take different routes to the same server. On
+our servers about half of the proxy-server paths split their ports between
+routes up to 2 ms apart, and a port keeps its route. PathProbe pings the next
+hop from several source ports before the connection is set up and keeps the
+fastest one, like ezQuake's `cl_portpingprobe` does on the client side.
+
+PathProbe is on by default for QuakeWorld. A client opts out with
+`setinfo pathprobe 0`; `sv_pathprobe_enable 0` turns it off for everyone.
+Quake III connections never use it. Defaults in `qwfwd.cfg`:
 
 ```
 set sv_pathprobe_enable 1
-pathprobe_add 192.0.2.10:27500
-pathprobe_add [2001:db8::10]:27500
-set sv_pathprobe_count 4
-set sv_pathprobe_delay 250
+set sv_pathprobe_count 256
+set sv_pathprobe_delay 1000
+set sv_pathprobe_host_pps 8192
+set sv_pathprobe_global_pps 32768
 ```
 
-The PathProbe list is separate from the forwarding whitelist. An empty list
-disables measurement. `pathprobe_clear` empties the list and SIGHUP rebuilds
-it from the config. Normal bans and forwarding restrictions still apply.
-A missing permission, an exhausted budget, or a client without the exact
-opt-in uses the normal handshake. Quake III connections never use PathProbe.
+- `sv_pathprobe_count` is the number of candidate ports, including the
+  original one, clamped to 1–500. Measured gains grow up to about 256
+  candidates and level off after that.
+- Each candidate gets up to three sequential pings. The lowest RTT any
+  candidate measured wins; with no valid reply the original socket stays.
+- `sv_pathprobe_delay` is the measurement deadline in milliseconds (default
+  1000, maximum 10000, nonpositive values use the default). Once one
+  candidate has three replies, the others have at most 25 ms to finish.
+- Pings are limited per destination IP across ports (`sv_pathprobe_host_pps`)
+  and overall (`sv_pathprobe_global_pps`, at most 65536) in any rolling
+  second, and to 4096 candidate sockets across connections. Players joining
+  at once share these limits; later ones get fewer candidates, or the normal
+  handshake when nothing is left. qwfwd raises its soft open-files limit to
+  8192 (within the hard limit) at startup.
 
-- The count includes the original socket and is clamped to 1–8. Up to 32
-  candidates can be active across connections. Each candidate gets at most
-  three sequential pings. The proxy limits these pings to 24 per destination
-  IP across ports and 96 overall in any rolling second.
-- The delay is a hard measurement deadline in milliseconds (default 250,
-  maximum 1000, nonpositive values use the default). Once one candidate has
-  three replies, the remaining candidates have at most 25 ms to finish.
-  Selection ends sooner if all candidates finish.
-- More replies win. Ties use the lowest observed RTT, then candidate order.
-  With no valid replies the proxy keeps the original socket. A destination
-  change discards the old measurements.
-- Only a one-byte `A2A_ACK` from the exact target counts. Queued duplicates
-  are drained before another request. A delayed duplicate can still resemble
-  a fresh reply because the protocol has no request ID.
+`pathprobe_add <IPv4:port or [IPv6]:port>` restricts PathProbe to the listed
+servers; an empty list allows every server the forwarding rules allow.
+`pathprobe_clear` empties the list and SIGHUP rebuilds it from the config.
+A destination change discards the old measurements.
+
+Only a one-byte `A2A_ACK` from the exact target counts. Queued duplicates are
+drained before another request. A delayed duplicate can still resemble a
+fresh reply because the protocol has no request ID.
 
 The selected socket carries the connection. For example:
 
 ```
-[qwfwd] Source port 48327: min proxy-server RTT 11.52 ms (3/3 replies, 4 ports)
+[qwfwd] Source port 48327: min proxy-server RTT 11.52 ms (3/3 replies, 256 ports)
 ```
 
 This reports the proxy's local UDP port and the minimum measured RTT to the

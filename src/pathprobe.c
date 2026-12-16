@@ -1,15 +1,16 @@
 /*
- * Optional QuakeWorld source port selection.
+ * QuakeWorld source port selection. Different UDP source ports can take
+ * different routes to the same server; measure several and keep the fastest.
  * The peer owns its original socket until selection succeeds.
  */
 #include "qwfwd.h"
 
 #define MAX_TARGETS 1024
-#define MAX_CANDIDATES 8
-#define MAX_ACTIVE 32
+#define MAX_CANDIDATES 500
+#define MAX_ACTIVE 4096		// candidates across all connections; main.c raises RLIMIT_NOFILE
 #define SAMPLES 3
-#define PER_HOST_PPS 24
-#define GLOBAL_PPS 96
+#define HISTORY 65536		// upper bound for sv_pathprobe_global_pps
+#define HOST_SLOTS 1024
 #define GRACE_SECONDS 0.025
 
 typedef struct
@@ -27,25 +28,31 @@ struct pathprobe
 	candidate_t ports[MAX_CANDIDATES];
 };
 
-static cvar_t *enabled, *port_count, *delay_ms;
+static cvar_t *enabled, *port_count, *delay_ms, *host_pps, *global_pps;
 static net_addr_t targets[MAX_TARGETS];
 static int target_count, active;
 
-// Keep actual send times across reconnects and config reloads. Count all ports
-// on a host together. The global limit bounds both storage and lookup cost.
+// Pings sent in the last second, oldest first, kept across reconnects and
+// config reloads. Each destination IP (all ports together) hashes to a slot
+// holding its count, so a check costs no scan. A shared slot only makes the
+// per-host limit stricter.
 static struct
 {
-	net_addr_t to;
 	double time;
-} history[GLOBAL_PPS];
-static int next_send, history_count;
+	unsigned short slot;
+} history[HISTORY];
+static int history_head, history_count;
+static int host_sent[HOST_SLOTS];
 
+// An empty list allows every destination the forwarding rules allow.
 static qbool Allowed(const net_addr_t *to)
 {
 	int i;
 
 	if (enabled->integer != 1)
 		return false;
+	if (!target_count)
+		return true;
 	for (i = 0; i < target_count; i++)
 		if (NET_CompareAddress(to, &targets[i]))
 			return true;
@@ -89,42 +96,68 @@ void PathProbe_Clear(void)
 
 void PathProbe_Init(void)
 {
-	enabled = Cvar_Get("sv_pathprobe_enable", "0", 0);
-	port_count = Cvar_Get("sv_pathprobe_count", "4", 0);
-	delay_ms = Cvar_Get("sv_pathprobe_delay", "250", 0);
+	enabled = Cvar_Get("sv_pathprobe_enable", "1", 0);
+	port_count = Cvar_Get("sv_pathprobe_count", "256", 0);
+	delay_ms = Cvar_Get("sv_pathprobe_delay", "1000", 0);
+	host_pps = Cvar_Get("sv_pathprobe_host_pps", "8192", 0);
+	global_pps = Cvar_Get("sv_pathprobe_global_pps", "32768", 0);
 	Cmd_AddCommand("pathprobe_add", AddTarget);
 	Cmd_AddCommand("pathprobe_clear", PathProbe_Clear);
 	PathProbe_Clear();
 }
 
+static unsigned short HostSlot(const net_addr_t *to)
+{
+	const unsigned char *b;
+	size_t i, n;
+	unsigned int h = 2166136261u;
+
+	if (to->sa.sa_family == AF_INET6)
+	{
+		b = (const unsigned char *)&to->v6.sin6_addr;
+		n = sizeof(to->v6.sin6_addr);
+	}
+	else
+	{
+		b = (const unsigned char *)&to->v4.sin_addr;
+		n = sizeof(to->v4.sin_addr);
+	}
+	for (i = 0; i < n; i++)
+		h = (h ^ b[i]) * 16777619u;
+	return (unsigned short)(h % HOST_SLOTS);
+}
+
+// Pings this destination may still get in the current rolling second.
 static int Budget(const net_addr_t *to, double now)
 {
-	int i, global = GLOBAL_PPS, host = PER_HOST_PPS;
+	int global = (int)bound(1, global_pps->integer, HISTORY);
+	int host = (int)bound(1, host_pps->integer, global);
 
-	for (i = 0; i < history_count; i++)
+	while (history_count && now - history[history_head].time >= 1.0)
 	{
-		if (now - history[i].time >= 1.0)
-			continue;
-		global--;
-		if (NET_CompareBaseAddress(to, &history[i].to))
-			host--;
+		host_sent[history[history_head].slot]--;
+		history_head = (history_head + 1) % HISTORY;
+		history_count--;
 	}
-	return host < global ? host : global;
+	global -= history_count;
+	host -= host_sent[HostSlot(to)];
+	host = host < global ? host : global;
+	return host > 0 ? host : 0;
 }
 
 static qbool SendSample(peer_t *p, candidate_t *c)
 {
 	static const char ping[] = "\xff\xff\xff\xff" "ping\n";
 	double now = Sys_DoubleTime();
+	int i;
 
 	if (now >= p->probe->deadline || Budget(&p->to, now) == 0)
 		return false;
 
-	history[next_send].time = now;
-	history[next_send].to = p->to;
-	next_send = (next_send + 1) % GLOBAL_PPS;
-	if (history_count < GLOBAL_PPS)
-		history_count++;
+	i = (history_head + history_count++) % HISTORY;
+	history[i].time = now;
+	history[i].slot = HostSlot(&p->to);
+	host_sent[history[i].slot]++;
 
 	c->sent = now;
 	NET_SendPacket(c->socket, sizeof(ping) - 1, ping, &p->to);
@@ -152,8 +185,9 @@ qbool PathProbe_Start(peer_t *p)
 	struct pathprobe *probe;
 	double now;
 
+	// On unless the client opts out with "setinfo pathprobe 0".
 	Info_ValueForKey(p->userinfo, "pathprobe", value, sizeof(value));
-	if (strcmp(value, "1") || !Allowed(&p->to))
+	if (!strcmp(value, "0") || !Allowed(&p->to))
 	{
 		PathProbe_Cancel(p);
 		return false;
@@ -166,12 +200,18 @@ qbool PathProbe_Start(peer_t *p)
 	if (count > MAX_CANDIDATES)
 		count = MAX_CANDIDATES;
 	if (delay <= 0)
-		delay = 250;
-	if (delay > 1000)
 		delay = 1000;
+	if (delay > 10000)
+		delay = 10000;
 
+	// Players joining at once share the limits: later ones get fewer ports
+	// rather than none.
 	now = Sys_DoubleTime();
-	if (active + count > MAX_ACTIVE || Budget(&p->to, now) < count * SAMPLES)
+	if (count > MAX_ACTIVE - active)
+		count = MAX_ACTIVE - active;
+	if (count > Budget(&p->to, now) / SAMPLES)
+		count = Budget(&p->to, now) / SAMPLES;
+	if (count < 1)
 		return false;
 
 	p->probe = probe = Sys_malloc(sizeof(*probe));
@@ -300,8 +340,9 @@ void PathProbe_Service(peer_t *p, const net_poll_t *poll)
 
 		if (c->replies == SAMPLES)
 			complete++;
-		if (c->replies && (!best || c->replies > best->replies ||
-		    (c->replies == best->replies && c->min_rtt < best->min_rtt)))
+		// Lowest RTT wins, as in ezQuake. A candidate cut short by a lost
+		// ping or the deadline still competes with what it measured.
+		if (c->replies && (!best || c->min_rtt < best->min_rtt))
 			best = c;
 	}
 	if (complete == probe->count || Sys_DoubleTime() >= probe->deadline)

@@ -33,17 +33,21 @@ def target(server):
 
 
 @contextmanager
-def running(binary, client, allowed, count=1, deadline=250, enable=True):
+def running(binary, client, allowed, count=1, deadline=250, enable=True, cvars=(), config=""):
     with udp() as reservation:
         proxy = reservation.getsockname()
     args = [binary, str(proxy[1]), proxy[0], "+developer", "1",
             "+masters_query", "0", "+masters_heartbeat", "0",
             "+sv_pathprobe_count", str(count), "+sv_pathprobe_delay", str(deadline)]
-    if enable:
-        args += ["+sv_pathprobe_enable", "1"]
+    args += ["+sv_pathprobe_enable", "1" if enable else "0"]
+    for name, value in cvars:
+        args += ["+" + name, str(value)]
     for server in allowed:
         args += ["+pathprobe_add", target(server)]
     with tempfile.TemporaryDirectory(prefix="qwfwd-test-") as directory, tempfile.TemporaryFile() as log:
+        if config:
+            with open(os.path.join(directory, "qwfwd.cfg"), "w") as cfg:
+                cfg.write(config)
         proc = subprocess.Popen(args, cwd=directory, stdout=log, stderr=log)
         try:
             client.settimeout(0.05)
@@ -84,9 +88,11 @@ def running(binary, client, allowed, count=1, deadline=250, enable=True):
 
 
 def scenario(binary, name, count, delays, expected_index=None, expected_samples=3,
-             deadline=1000, reconnect=False, noise=False, require_all=True, max_wait=None):
+             deadline=1000, reconnect=False, noise=False, require_all=True, max_wait=None,
+             expected_ports=None, cvars=()):
+    expected_ports = expected_ports or count
     with udp() as server, udp() as stranger, udp() as client, \
-            running(binary, client, [server], count, deadline) as (join, proxy):
+            running(binary, client, [server], count, deadline, cvars=cvars) as (join, proxy):
         old_winner = None
         for cycle in range(2 if reconnect else 1):
             ports = []
@@ -142,7 +148,7 @@ def scenario(binary, name, count, delays, expected_index=None, expected_samples=
                 if connected_port is not None and acknowledged:
                     break
             assert connected_port is not None and acknowledged, "connection did not complete"
-            assert len(ports) == count, (len(ports), count)
+            assert len(ports) == expected_ports, (len(ports), expected_ports)
             if expected_index is None:
                 assert report is None, "invalid packets produced a fabricated RTT"
                 assert all(n == 1 for n in requests.values()), "invalid replies advanced sampling"
@@ -152,7 +158,7 @@ def scenario(binary, name, count, delays, expected_index=None, expected_samples=
                 assert report is not None, "missing RTT report"
                 assert int(report[1]) == connected_port[1], "reported source port differs from connection"
                 assert int(report[3]) == expected_samples, report.group()
-                assert int(report[4]) == count, report.group()
+                assert int(report[4]) == expected_ports, report.group()
                 expected_min = min(delays(expected_index, sample) for sample in range(expected_samples)) * 1000
                 measured = float(report[2])
                 assert expected_min - 1 <= measured < expected_min + 20, (measured, expected_min)
@@ -174,18 +180,33 @@ def packet(server, prefix):
 def fallback_tests(binary):
     with udp() as server, udp() as other, udp() as client:
         for name, enabled, targets, opt in [
-            ("default off", False, [server], "1"),
-            ("empty list", True, [], "1"),
+            ("disabled", False, [server], "1"),
             ("port mismatch", True, [other], "1"),
-            ("no opt-in", True, [server], None),
             ("opt-out", True, [server], "0"),
-            ("invalid opt-in", True, [server], "1x"),
         ]:
             with running(binary, client, targets, enable=enabled) as (join, _):
                 join(server, opt)
                 packet(server, b"getchallenge")
                 packet(client, b"j")
                 print("PASS", name, "uses normal handshake")
+
+
+def default_on_tests(binary):
+    with udp() as server, udp() as client:
+        for name, targets, opt in [
+            ("no setinfo", [server], None),
+            ("other setinfo value", [server], "1x"),
+            ("empty list", [], None),
+        ]:
+            with running(binary, client, targets) as (join, _):
+                join(server, opt)
+                for _ in range(3):
+                    addr = packet(server, b"ping")
+                    server.sendto(b"l", addr)
+                assert REPORT.search(client.recv(8192))
+                packet(client, b"j")
+                assert packet(server, b"getchallenge") == addr
+                print("PASS", name, "probes by default")
 
 
 def switch_tests(binary):
@@ -238,9 +259,12 @@ def deadline_test(binary):
         print("PASS no RTT or extra sample after deadline")
 
 
+OLD_BUDGET = (("sv_pathprobe_host_pps", 24), ("sv_pathprobe_global_pps", 96))
+
+
 def budget_test(binary):
     with udp() as a, udp() as b, udp() as client, \
-            running(binary, client, [a, b], count=8) as (join, _):
+            running(binary, client, [a, b], count=8, cvars=OLD_BUDGET) as (join, _):
         join(a)
         for _ in range(24):
             addr = packet(a, b"ping")
@@ -258,7 +282,10 @@ def reload_test(binary):
     if not hasattr(signal, "SIGHUP"):
         print("SKIP SIGHUP unavailable")
         return
-    with udp() as server, udp() as client, running(binary, client, [server], deadline=1000) as (join, _):
+    # Only the command line allows this server; the reloaded config lists another.
+    with udp() as server, udp() as other, udp() as client, \
+            running(binary, client, [server], deadline=1000,
+                    config=f"pathprobe_add {target(other)}\n") as (join, _):
         join(server)
         packet(server, b"ping")
         join.process.send_signal(signal.SIGHUP)
@@ -298,7 +325,7 @@ def global_budget_test(binary):
             print("SKIP multiple loopback addresses unavailable")
             return
         client = stack.enter_context(udp())
-        join, _ = stack.enter_context(running(binary, client, servers, count=8))
+        join, _ = stack.enter_context(running(binary, client, servers, count=8, cvars=OLD_BUDGET))
         for server in servers[:-1]:
             join(server)
             for _ in range(24):
@@ -328,9 +355,18 @@ def main():
              lambda i, n: 0.020 if n == 0 else None, 0, expected_samples=1, deadline=150)
     scenario(binary, "last of eight candidates wins", 8,
              lambda i, n: 0.005 if i == 7 else 0.030, 7, require_all=False)
-    scenario(binary, "complete samples beat a faster partial result without waiting a second", 2,
-             lambda i, n: .012 if i else (.006 if n == 0 else None), 1, require_all=False, max_wait=.25)
+    scenario(binary, "lowest RTT wins even with fewer replies, without waiting a second", 2,
+             lambda i, n: .012 if i else (.006 if n == 0 else None), 0, expected_samples=1,
+             require_all=False, max_wait=.25)
+    scenario(binary, "short budget gives fewer candidates instead of none", 8,
+             lambda i, n: 0.005 if i == 3 else 0.030, 3, expected_ports=4,
+             require_all=False, cvars=(("sv_pathprobe_host_pps", 12),))
+    scenario(binary, "500 candidates and the last one wins", 500,
+             lambda i, n: 0.010 if i == 499 else 0.080, 499, require_all=False)
+    scenario(binary, "more than 500 candidates is clamped to 500", 600,
+             lambda i, n: 0.010 if i == 0 else 0.080, 0, expected_ports=500, require_all=False)
     fallback_tests(binary)
+    default_on_tests(binary)
     switch_tests(binary)
     deadline_test(binary)
     budget_test(binary)
