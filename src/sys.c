@@ -127,6 +127,8 @@ void Sys_Printf(char *fmt, ...)
 			*t = '.';
 		if (*t == 157 || *t == 158 || *t == 159)
 			*t = '-';
+		if (*t == 128)
+			*t = '.'; // 128 - 128 would end the string here
 		if (*t >= 128)
 			*t -= 128;
 		if (*t == 16)
