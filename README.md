@@ -93,6 +93,62 @@ force CMake generator to be unix makefiles
 build QWFWD for ``linux-amd64`` version, you can provide
 any platform combinations.
 
+## PathProbe: source port selection
+
+Different UDP source ports can take different routes to the same server. On
+our servers about half of the proxy-server paths split their ports between
+routes up to 2 ms apart, and a port keeps its route. PathProbe pings the next
+hop from several source ports before the connection is set up and keeps the
+fastest one, like ezQuake's `cl_portpingprobe` does on the client side.
+
+PathProbe is on by default for QuakeWorld. A client opts out with
+`setinfo pathprobe 0`; `sv_pathprobe_enable 0` turns it off for everyone.
+Quake III connections never use it. Defaults in `qwfwd.cfg`:
+
+```
+set sv_pathprobe_enable 1
+set sv_pathprobe_count 256
+set sv_pathprobe_delay 1000
+set sv_pathprobe_host_pps 8192
+set sv_pathprobe_global_pps 32768
+```
+
+- `sv_pathprobe_count` is the number of candidate ports, including the
+  original one, clamped to 1–500. Measured gains grow up to about 256
+  candidates and level off after that.
+- Each candidate gets up to three sequential pings. The lowest RTT any
+  candidate measured wins; with no valid reply the original socket stays.
+- `sv_pathprobe_delay` is the measurement deadline in milliseconds (default
+  1000, maximum 10000, nonpositive values use the default). Once one
+  candidate has three replies, the others have at most 25 ms to finish.
+- Pings are limited per destination IP across ports (`sv_pathprobe_host_pps`)
+  and overall (`sv_pathprobe_global_pps`, at most 65536) in any rolling
+  second, and to 4096 candidate sockets across connections. Players joining
+  at once share these limits; later ones get fewer candidates, or the normal
+  handshake when nothing is left. qwfwd raises its soft open-files limit to
+  8192 (within the hard limit) at startup.
+
+`pathprobe_add <IPv4:port or [IPv6]:port>` restricts PathProbe to the listed
+servers; an empty list allows every server the forwarding rules allow.
+`pathprobe_clear` empties the list and SIGHUP rebuilds it from the config.
+A destination change discards the old measurements.
+
+Only a one-byte `A2A_ACK` from the exact target counts. Queued duplicates are
+drained before another request. A delayed duplicate can still resemble a
+fresh reply because the protocol has no request ID.
+
+The selected socket carries the connection. For example:
+
+```
+[qwfwd] Source port 48327: min proxy-server RTT 11.52 ms (3/3 replies, 256 ports)
+```
+
+This reports the proxy's local UDP port and the minimum measured RTT to the
+next hop. NAT may translate the port. The client-to-proxy path and game
+processing time are outside this measurement.
+
+Run the loopback tests with `python3 tests/pathprobe.py build/qwfwd`.
+
 ## Versioning
 
 For the versions available, see the [tags on this repository][qwfwd-tags].

@@ -41,6 +41,7 @@ set(SRC_COMMON
     "${DIR_SRC}/msg.c"
     "${DIR_SRC}/net.c"
     "${DIR_SRC}/net_tcp.c"
+    "${DIR_SRC}/pathprobe.c"
     "${DIR_SRC}/peer.c"
     "${DIR_SRC}/query.c"
     "${DIR_SRC}/svc.c"
@@ -63,6 +64,7 @@ set(LFLAGS)
 # Set target
 add_executable(${PROJECT_NAME} ${SRC_COMMON})
 target_compile_features(${PROJECT_NAME} PRIVATE c_std_11)
+set_property(TARGET ${PROJECT_NAME} PROPERTY C_STANDARD 11)
 target_link_libraries(${PROJECT_NAME} PRIVATE c-ares::cares_static)
 set_target_properties(${PROJECT_NAME}
 	PROPERTIES #PREFIX "" # Strip lib prefix.
