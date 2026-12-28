@@ -240,8 +240,13 @@ int main(int _argc, char *_argv[])
 	}
 
 	memset(&params, 0, sizeof(params));
-	params.port = (argc > 1) ? atoi(argv[1]) : 0;
-	strlcpy(params.ip, (argc > 2 && argv[2][0] != '-' && argv[2][0] != '+')  ? argv[2] : "", sizeof(params.ip));
+	// positional [port [ip]] come first; a leading +command means neither was given
+	if (argc > 1 && argv[1][0] != '+')
+	{
+		params.port = atoi(argv[1]);
+		if (argc > 2 && argv[2][0] != '-' && argv[2][0] != '+')
+			strlcpy(params.ip, argv[2], sizeof(params.ip));
+	}
 
 	FWD_proc(&params);
 	return 0;
