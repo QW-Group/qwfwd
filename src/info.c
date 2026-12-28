@@ -11,8 +11,10 @@ qbool ValidateUserInfo (char *userinfo)
 		if (*userinfo == '\\')
 			userinfo++;
 
-		if (*userinfo++ == '\\')
+		// Reject empty fields and trailing separators before advancing.
+		if (*userinfo == '\\' || *userinfo == '\0')
 			return false;
+		userinfo++;
 
 		while (*userinfo && *userinfo != '\\')
 			userinfo++;
