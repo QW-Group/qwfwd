@@ -37,7 +37,9 @@ The game starts with a Cbuf_AddText ("exec quake.rc\n"); Cbuf_Execute ();
 #ifndef __CMD_H__
 #define __CMD_H__
 
-#define MAXCMDBUF 16384
+// room for the largest file exec reads (the 1024 * 100 buffer in Cmd_Exec_f)
+// plus commands still waiting
+#define MAXCMDBUF (1024 * 128)
 
 typedef struct cbuf_s {
 	char	text_buf[MAXCMDBUF];
