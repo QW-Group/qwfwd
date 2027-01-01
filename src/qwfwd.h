@@ -437,6 +437,7 @@ extern	net_socket_t	net_from_socket;
 extern	sizebuf_t		net_message;
 
 int					NET_GetPacket(net_socket_t s, sizebuf_t *msg);
+void				NET_FlushSendErrors(void);
 void				NET_SendPacket(net_socket_t s, int length, const void *data, const net_addr_t *to);
 net_socket_t		NET_UDP_OpenSocket(int family, const net_addr_t *local);
 qbool				NET_IPv6RouteMissing(const net_addr_t *to);

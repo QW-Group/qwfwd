@@ -180,6 +180,7 @@ DWORD WINAPI FWD_proc(void *lpParameter)
 
 		Cbuf_Execute();			// Process console commands.
 		FWD_update_peers();		// Do basic proxy job.
+		NET_FlushSendErrors();
 		NET_DNS_Frame();
 		QRY_Frame();			// Do query related job.
 		SV_CleanBansIPList();	// Periodically check is it time to remove some bans.

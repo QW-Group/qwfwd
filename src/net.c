@@ -231,6 +231,86 @@ static int NET_SendIPv6Packet(net_socket_t s, int length, const void *data, cons
 #endif
 }
 
+// Group failures across destinations so a whole unreachable server list
+// produces one diagnostic per address family and error code.
+#define NET_SEND_ERROR_INTERVAL 60
+#define NET_SEND_ERROR_SLOTS 16
+
+typedef struct
+{
+	int family;
+	int error;
+	unsigned int suppressed;
+} net_send_error_t;
+
+static net_send_error_t send_errors[NET_SEND_ERROR_SLOTS];
+static int send_error_count;
+static unsigned int send_error_overflow;
+static double send_error_deadline;
+
+void NET_FlushSendErrors(void)
+{
+	if (!send_error_count || Sys_DoubleTime() < send_error_deadline)
+		return;
+
+	for (int i = 0; i < send_error_count; i++)
+	{
+		const net_send_error_t *entry = &send_errors[i];
+		if (entry->suppressed)
+			Sys_Printf("NET_SendPacket: suppressed %u IPv%d UDP send failures (%d) in %d seconds\n",
+			           entry->suppressed, entry->family == AF_INET6 ? 6 : 4, entry->error, NET_SEND_ERROR_INTERVAL);
+	}
+	if (send_error_overflow)
+		Sys_Printf("NET_SendPacket: suppressed %u other UDP send failures in %d seconds\n",
+		           send_error_overflow, NET_SEND_ERROR_INTERVAL);
+	send_error_overflow = 0;
+	send_error_count = 0;
+}
+
+static void NET_LogSendError(const net_addr_t *to, int error)
+{
+	char address[NET_ADDRSTRLEN];
+#ifdef _WIN32
+	char message[256];
+#else
+	const char *message;
+#endif
+
+	if (error == EWOULDBLOCK || error == ECONNREFUSED)
+		return;
+
+	NET_FlushSendErrors();
+	for (int i = 0; i < send_error_count; i++)
+	{
+		net_send_error_t *entry = &send_errors[i];
+		if (entry->family == to->sa.sa_family && entry->error == error)
+		{
+			entry->suppressed++;
+			return;
+		}
+	}
+
+	if (!send_error_count)
+		send_error_deadline = Sys_DoubleTime() + NET_SEND_ERROR_INTERVAL;
+	if (send_error_count == NET_SEND_ERROR_SLOTS)
+	{
+		send_error_overflow++;
+		return;
+	}
+	send_errors[send_error_count++] = (net_send_error_t){to->sa.sa_family, error, 0};
+
+#ifdef _WIN32
+	if (!FormatMessageA(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, NULL,
+	                    error, 0, message, sizeof(message), NULL))
+		strlcpy(message, "Winsock error", sizeof(message));
+	message[strcspn(message, "\r\n")] = 0;
+#else
+	message = strerror(error);
+#endif
+	Sys_Printf("NET_SendPacket: UDP send to %s failed (%d): %s\n",
+	           NET_AdrToString(to, address, sizeof(address)), error, message);
+}
+
 void NET_SendPacket(net_socket_t s, int length, const void *data, const net_addr_t *to)
 {
 	socklen_t addrlen = to->sa.sa_family == AF_INET6 ? sizeof(to->v6) : sizeof(to->v4);
@@ -242,15 +322,7 @@ void NET_SendPacket(net_socket_t s, int length, const void *data, const net_addr
 		result = sendto(s, (const char *)data, length, 0, &to->sa, addrlen);
 
 	if (result == SOCKET_ERROR)
-	{
-		if (qerrno == EWOULDBLOCK)
-			return;
-
-		if (qerrno == ECONNREFUSED)
-			return;
-
-		Sys_Printf ("NET_SendPacket: UDP send failed: (%i): %s\n", qerrno, strerror (qerrno));
-	}
+		NET_LogSendError(to, qerrno);
 }
 
 //=============================================================================

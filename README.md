@@ -58,6 +58,13 @@ name it tries A first and queries AAAA only if it gets no IPv4 address.
 literals. An IPv6 ban matches a single address. Existing IPv4 wildcard bans
 keep their meaning.
 
+## UDP send errors
+
+The first failure for each address family and error code includes the
+destination IP and port. At the end of a 60-second window, qwfwd reports
+how many repeats it suppressed across destinations. It tracks up to 16
+distinct combinations per window and counts any others together.
+
 ## Building binaries
 
 ### Build from source with CMake
