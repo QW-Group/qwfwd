@@ -31,10 +31,25 @@ game port when the IPv4 bind address is `0.0.0.0`. If IPv6 is unavailable,
 qwfwd logs the reason and continues on IPv4. With a specific IPv4 bind address,
 `auto` listens only on IPv4.
 
+In auto mode, qwfwd checks local IPv6 routing when it learns its first
+IPv6 destination. UDP `connect()` selects a route without sending packets.
+The check tries the IPv6 masters and up to four distinct server addresses,
+rotating through the list on retries. One usable route keeps queries active.
+Healthy routes need no periodic checks. Routing errors on the IPv6 listener
+trigger a new check at most once per minute.
+
+If all sampled destinations lack a route or source address, qwfwd pauses
+IPv6 master queries, heartbeats and server probes. The listener and game
+forwarding stay active. Retries start after one minute and double up to
+one hour. An inconclusive check preserves the current state and retries
+after one minute. Use `heartbeat` to recheck immediately after fixing
+the network. A change to the master list also resets the timer.
+
 Use `set net_ip6 "::"` in `qwfwd.cfg` to explicitly listen on all IPv6
 addresses, or set a specific IPv6 address to bind only that address. An explicit
-IPv6 bind must succeed for qwfwd to start. Set `net_ip6 ""` to accept incoming
-requests only over IPv4. A client connected to qwfwd over IPv4 can still reach
+IPv6 bind must succeed for qwfwd to start and bypasses the route check.
+Set `net_ip6 ""` to accept incoming requests only over IPv4. A client
+connected to qwfwd over IPv4 can still reach
 an IPv6 game server if the machine running qwfwd has IPv6 connectivity to that
 server. qwfwd uses a separate IPv6 UDP socket per client to exchange game
 traffic with the server.
@@ -48,6 +63,13 @@ name it tries A first and queries AAAA only if it gets no IPv4 address.
 `whitelistadd`, `whitelistremove`, `addip`, and `removeip` accept IPv6
 literals. An IPv6 ban matches a single address. Existing IPv4 wildcard bans
 keep their meaning.
+
+## UDP send errors
+
+The first failure for each address family and error code includes the
+destination IP and port. At the end of a 60-second window, qwfwd reports
+how many repeats it suppressed across destinations. It tracks up to 16
+distinct combinations per window and counts any others together.
 
 ## Building binaries
 

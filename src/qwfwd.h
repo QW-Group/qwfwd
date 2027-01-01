@@ -428,6 +428,8 @@ double			Sys_DoubleTime (void);
 // net.c
 //
 
+typedef enum { NET_ROUTE_UNKNOWN, NET_ROUTE_MISSING, NET_ROUTE_AVAILABLE } net_route_t;
+
 extern	cvar_t			*net_ip, *net_port;
 
 extern	net_socket_t	net_socket;
@@ -437,8 +439,10 @@ extern	net_socket_t	net_from_socket;
 extern	sizebuf_t		net_message;
 
 int					NET_GetPacket(net_socket_t s, sizebuf_t *msg);
+void				NET_FlushSendErrors(double now);
 void				NET_SendPacket(net_socket_t s, int length, const void *data, const net_addr_t *to);
 net_socket_t		NET_UDP_OpenSocket(int family, const net_addr_t *local);
+net_route_t			NET_CheckIPv6Route(const net_addr_t *to);
 size_t				NET_PollAdd(net_poll_t *poll, net_socket_t socket, short events);
 int					NET_PollWait(const net_poll_t *poll, int timeout_us);
 qbool				NET_ParseIPv4(const char *host, struct in_addr *address);
@@ -546,7 +550,8 @@ void				Info_SetValueForKeyEx (char *s, const char *key, const char *value, unsi
 #define QRY_PINGSTATUS_V2_MAX_SIZE (QRY_PINGSTATUS_V2_HEADER_SIZE + MAX_SERVERS_IPV4 * 9 + MAX_SERVERS_IPV6 * 21)
 
 void				QRY_Init(void);
-void				QRY_Frame(void);
+void				QRY_Frame(double now);
+void				QRY_IPv6RouteError(void);
 int					QRY_ProbeTimeoutUs(int max_usec);
 qbool				QRY_SV_ChallengeReply(void);
 qbool				QRY_SV_PingReply(void);
