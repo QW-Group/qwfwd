@@ -4,6 +4,8 @@
 
 #include "qwfwd.h"
 
+#define QW_IPV6_ROUTE_INTERVAL 60
+#define QW_IPV6_ROUTE_SERVER_SAMPLES 4
 #define QW_SERVER_PROBE_BATCHES_PER_SECOND 10
 #define QW_SERVER_PROBE_INTERVAL (1.0 / QW_SERVER_PROBE_BATCHES_PER_SECOND)
 #define QW_SERVER_PROBE_TARGET_SECONDS 20
@@ -90,6 +92,7 @@ static double next_probe_batch;	// Earliest time to send another batch.
 static double startup_probe_until;	// End of the initial two-probe budget.
 static int probe_fraction;	// Remainder of the per-second rate divided over batches.
 static masters_t masters;
+static net_socket_t query_socket6 = INVALID_SOCKET; // May be paused independently of the listener.
 
 typedef struct
 {
@@ -308,6 +311,66 @@ static void QRY_UpdateMasters(void)
 		QRY_LookupNames(&master6_lookup, MAX_MASTERS, QW_DEFAULT_MASTER_SERVER_PORT, QRY_AddMaster);
 }
 
+// Try the configured IPv6 masters and a bounded sample of discovered
+// servers. One usable route is enough to keep IPv6 queries running.
+static qbool QRY_HasIPv6Route(void)
+{
+	int samples = 0;
+
+	for (int i = 0; i < MAX_MASTER_ADDRESSES; i++)
+	{
+		const master_t *m = &masters.master[i];
+		if (m->state == ms_used && m->addr.sa.sa_family == AF_INET6 && !NET_IPv6RouteMissing(&m->addr))
+			return true;
+	}
+
+	if (masters_query->integer && sv_count[1])
+	{
+		for (const server_t *sv = servers; sv && samples < QW_IPV6_ROUTE_SERVER_SAMPLES; sv = sv->next)
+		{
+			if (sv->addr.sa.sa_family != AF_INET6)
+				continue;
+			if (!NET_IPv6RouteMissing(&sv->addr))
+				return true;
+			samples++;
+		}
+	}
+	return false;
+}
+
+static void QRY_UpdateIPv6Route(void)
+{
+	static double next_check;
+	double now = Sys_DoubleTime();
+	qbool available;
+
+	if (net_socket6 == INVALID_SOCKET || now < next_check ||
+	    (!masters_query->integer && !masters_heartbeat->integer) ||
+	    (!master6_lookup.count && !(masters_query->integer && sv_count[1])))
+		return;
+
+	next_check = now + QW_IPV6_ROUTE_INTERVAL;
+	available = QRY_HasIPv6Route();
+	if (available == (query_socket6 != INVALID_SOCKET))
+		return;
+
+	query_socket6 = available ? net_socket6 : INVALID_SOCKET;
+	Sys_Printf(available ? "IPv6: outbound route restored, resuming IPv6 queries and heartbeats\n"
+	                     : "IPv6: no outbound route, suspending IPv6 queries and heartbeats\n");
+
+	// Do not advertise stale measurements or age out the list on recovery.
+	for (server_t *sv = servers; sv; sv = sv->next)
+	{
+		if (sv->addr.sa.sa_family != AF_INET6)
+			continue;
+
+		sv->last_seen_at = now;
+		sv->qw_confirmed = sv->reply = false;
+		sv->next_challenge_at = sv->challenge_deadline = 0;
+		sv->ping = 0xffff;
+	}
+}
+
 // query master servers
 static void QRY_QueryMasters(void)
 {
@@ -329,7 +392,7 @@ static void QRY_QueryMasters(void)
 		if (m->state != ms_used || (!query_due && !retry_due))
 			continue;
 
-		socket_fd = m->addr.sa.sa_family == AF_INET6 ? net_socket6 : net_socket;
+		socket_fd = m->addr.sa.sa_family == AF_INET6 ? query_socket6 : net_socket;
 		if (socket_fd == INVALID_SOCKET)
 			continue;
 
@@ -370,7 +433,7 @@ static void QRY_HeartbeatMasters(void)
 		if (m->state != ms_used || current_time < m->next_heartbeat)
 			continue;
 
-		socket_fd = m->addr.sa.sa_family == AF_INET6 ? net_socket6 : net_socket;
+		socket_fd = m->addr.sa.sa_family == AF_INET6 ? query_socket6 : net_socket;
 		if (socket_fd == INVALID_SOCKET)
 			continue;
 
@@ -544,7 +607,7 @@ static void QRY_SV_Add(net_addr_t *addr)
 		servers = sv;
 		(*count)++;
 	}
-	else if (ipv6 && net_socket6 == INVALID_SOCKET)
+	else if (ipv6 && query_socket6 == INVALID_SOCKET)
 		sv->last_seen_at = Sys_DoubleTime();
 }
 
@@ -611,7 +674,7 @@ static qbool QRY_SV_ProbeServer(server_t *sv, double current)
 		sv->ping = 0xFFFF;
 	}
 
-	socket_fd = sv->addr.sa.sa_family == AF_INET6 ? net_socket6 : net_socket;
+	socket_fd = sv->addr.sa.sa_family == AF_INET6 ? query_socket6 : net_socket;
 	last_check = socket_fd == INVALID_SOCKET || !sv->qw_confirmed ? current : sv->ping_sent_at;
 
 	// check for dead server
@@ -649,7 +712,7 @@ static qbool QRY_SV_ProbeServer(server_t *sv, double current)
 static int QRY_SV_AvailableCount(void)
 {
 	return (net_socket != INVALID_SOCKET ? sv_count[0] : 0) +
-	       (net_socket6 != INVALID_SOCKET ? sv_count[1] : 0);
+	       (query_socket6 != INVALID_SOCKET ? sv_count[1] : 0);
 }
 
 int QRY_ProbeTimeoutUs(int max_usec)
@@ -964,6 +1027,7 @@ void QRY_Frame(void)
 {
 	QRY_FL_Update();					// update server filters
 	QRY_UpdateMasters();			// update master servers
+	QRY_UpdateIPv6Route();
 	QRY_QueryMasters();				// request time to time server list from masters
 	QRY_HeartbeatMasters();			// send heartbeat to masters time to time
 	QRY_SV_ProbeServers();
@@ -973,6 +1037,7 @@ void QRY_Frame(void)
 
 void QRY_Init(void)
 {
+	query_socket6 = net_socket6;
 	masters_query		= Cvar_Get("masters_query",		"1", 0);
 	masters_heartbeat	= Cvar_Get("masters_heartbeat",	"1", 0);
 	masters_list		= Cvar_Get("masters",			QW_DEFAULT_MASTER_SERVERS, 0);

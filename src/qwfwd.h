@@ -439,6 +439,7 @@ extern	sizebuf_t		net_message;
 int					NET_GetPacket(net_socket_t s, sizebuf_t *msg);
 void				NET_SendPacket(net_socket_t s, int length, const void *data, const net_addr_t *to);
 net_socket_t		NET_UDP_OpenSocket(int family, const net_addr_t *local);
+qbool				NET_IPv6RouteMissing(const net_addr_t *to);
 size_t				NET_PollAdd(net_poll_t *poll, net_socket_t socket, short events);
 int					NET_PollWait(const net_poll_t *poll, int timeout_us);
 qbool				NET_ParseIPv4(const char *host, struct in_addr *address);

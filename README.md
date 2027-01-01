@@ -31,9 +31,18 @@ game port when the IPv4 bind address is `0.0.0.0`. If IPv6 is unavailable,
 qwfwd logs the reason and continues on IPv4. With a specific IPv4 bind address,
 `auto` listens only on IPv4.
 
+In auto mode, qwfwd checks for an outbound IPv6 route once a minute when
+there are IPv6 destinations. It uses UDP `connect()` without sending packets,
+trying IPv6 masters and up to four discovered IPv6 servers. If all checks
+report a missing route or source address, qwfwd pauses IPv6 master queries,
+heartbeats and server probes until a route returns. The IPv6 listener and
+game forwarding stay active. This checks local routing only. A firewall or
+an unreachable remote host can still prevent delivery.
+
 Use `set net_ip6 "::"` in `qwfwd.cfg` to explicitly listen on all IPv6
 addresses, or set a specific IPv6 address to bind only that address. An explicit
-IPv6 bind must succeed for qwfwd to start. Set `net_ip6 ""` to accept incoming
+IPv6 bind must succeed for qwfwd to start and bypasses the route check.
+Set `net_ip6 ""` to accept incoming
 requests only over IPv4. A client connected to qwfwd over IPv4 can still reach
 an IPv6 game server if the machine running qwfwd has IPv6 connectivity to that
 server. qwfwd uses a separate IPv6 UDP socket per client to exchange game

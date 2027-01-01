@@ -15,6 +15,7 @@ static LPFN_WSARECVMSG net_wsarecvmsg;
 #endif
 
 static qbool net_ipv6_pktinfo;
+static qbool net_ipv6_auto;
 
 cvar_t				*net_ip;
 cvar_t				*net_port;
@@ -297,6 +298,29 @@ net_socket_t NET_UDP_OpenSocket(int family, const net_addr_t *local)
 	}
 
 	return s;
+}
+
+// UDP connect asks the kernel to select a route and source address without
+// sending a packet. Only definite routing failures should suspend queries.
+qbool NET_IPv6RouteMissing(const net_addr_t *to)
+{
+	net_socket_t s;
+	int error;
+
+	if (!net_ipv6_auto)
+		return false;
+
+	s = socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP);
+	if (s == INVALID_SOCKET)
+		return false;
+
+	error = connect(s, &to->sa, sizeof(to->v6)) == SOCKET_ERROR ? qerrno : 0;
+	closesocket(s);
+#ifdef _WIN32
+	return error == WSAENETUNREACH || error == WSAEHOSTUNREACH || error == WSAEADDRNOTAVAIL;
+#else
+	return error == ENETUNREACH || error == EHOSTUNREACH || error == EADDRNOTAVAIL;
+#endif
 }
 
 size_t NET_PollAdd(net_poll_t *poll, net_socket_t socket, short events)
@@ -587,7 +611,8 @@ void NET_Init (void)
 	net_addr_t local;
 	unsigned short listen_port;
 	const char *ip6 = Cvar_Get("net_ip6", "auto", CVAR_NOSET)->string;
-	const qbool auto_ipv6 = !strcmp(ip6, "auto");
+
+	net_ipv6_auto = !strcmp(ip6, "auto");
 
 	snprintf(port, sizeof(port), "%d", 	ps.params.port ? ps.params.port : QWFWD_DEFAULT_PORT);
 
@@ -610,7 +635,7 @@ void NET_Init (void)
 	if (net_socket == INVALID_SOCKET)
 		Sys_Error("NET_Init: failed to initialize IPv4 socket");
 
-	if (auto_ipv6)
+	if (net_ipv6_auto)
 		ip6 = local.v4.sin_addr.s_addr == htonl(INADDR_ANY) ? "::" : "";
 	if (*ip6)
 	{
@@ -618,7 +643,7 @@ void NET_Init (void)
 
 		if (error)
 		{
-			if (!auto_ipv6)
+			if (!net_ipv6_auto)
 				Sys_Error("NET_Init: %s [%s]", error, ip6);
 			Sys_Printf("qwfwd: IPv6 auto unavailable (%s), continuing with IPv4\n", error);
 		}
