@@ -248,9 +248,9 @@ static int send_error_count;
 static unsigned int send_error_overflow;
 static double send_error_deadline;
 
-void NET_FlushSendErrors(void)
+void NET_FlushSendErrors(double now)
 {
-	if (!send_error_count || Sys_DoubleTime() < send_error_deadline)
+	if (!send_error_count || now < send_error_deadline)
 		return;
 
 	for (int i = 0; i < send_error_count; i++)
@@ -270,6 +270,7 @@ void NET_FlushSendErrors(void)
 static void NET_LogSendError(const net_addr_t *to, int error)
 {
 	char address[NET_ADDRSTRLEN];
+	double now;
 #ifdef _WIN32
 	char message[256];
 #else
@@ -279,7 +280,8 @@ static void NET_LogSendError(const net_addr_t *to, int error)
 	if (error == EWOULDBLOCK || error == ECONNREFUSED)
 		return;
 
-	NET_FlushSendErrors();
+	now = Sys_DoubleTime();
+	NET_FlushSendErrors(now);
 	for (int i = 0; i < send_error_count; i++)
 	{
 		net_send_error_t *entry = &send_errors[i];
@@ -291,7 +293,7 @@ static void NET_LogSendError(const net_addr_t *to, int error)
 	}
 
 	if (!send_error_count)
-		send_error_deadline = Sys_DoubleTime() + NET_SEND_ERROR_INTERVAL;
+		send_error_deadline = now + NET_SEND_ERROR_INTERVAL;
 	if (send_error_count == NET_SEND_ERROR_SLOTS)
 	{
 		send_error_overflow++;
@@ -301,7 +303,7 @@ static void NET_LogSendError(const net_addr_t *to, int error)
 
 #ifdef _WIN32
 	if (!FormatMessageA(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, NULL,
-	                    error, 0, message, sizeof(message), NULL))
+	                    error, MAKELANGID(LANG_ENGLISH, SUBLANG_ENGLISH_US), message, sizeof(message), NULL))
 		strlcpy(message, "Winsock error", sizeof(message));
 	message[strcspn(message, "\r\n")] = 0;
 #else
@@ -309,6 +311,15 @@ static void NET_LogSendError(const net_addr_t *to, int error)
 #endif
 	Sys_Printf("NET_SendPacket: UDP send to %s failed (%d): %s\n",
 	           NET_AdrToString(to, address, sizeof(address)), error, message);
+}
+
+static qbool NET_IsRouteError(int error)
+{
+#ifdef _WIN32
+	return error == WSAENETUNREACH || error == WSAEHOSTUNREACH || error == WSAEADDRNOTAVAIL;
+#else
+	return error == ENETUNREACH || error == EHOSTUNREACH || error == EADDRNOTAVAIL;
+#endif
 }
 
 void NET_SendPacket(net_socket_t s, int length, const void *data, const net_addr_t *to)
@@ -322,7 +333,12 @@ void NET_SendPacket(net_socket_t s, int length, const void *data, const net_addr
 		result = sendto(s, (const char *)data, length, 0, &to->sa, addrlen);
 
 	if (result == SOCKET_ERROR)
-		NET_LogSendError(to, qerrno);
+	{
+		int error = qerrno;
+		if (net_ipv6_auto && s == net_socket6 && NET_IsRouteError(error))
+			QRY_IPv6RouteError();
+		NET_LogSendError(to, error);
+	}
 }
 
 //=============================================================================
@@ -374,25 +390,23 @@ net_socket_t NET_UDP_OpenSocket(int family, const net_addr_t *local)
 
 // UDP connect asks the kernel to select a route and source address without
 // sending a packet. Only definite routing failures should suspend queries.
-qbool NET_IPv6RouteMissing(const net_addr_t *to)
+net_route_t NET_CheckIPv6Route(const net_addr_t *to)
 {
 	net_socket_t s;
 	int error;
 
 	if (!net_ipv6_auto)
-		return false;
+		return NET_ROUTE_AVAILABLE;
 
 	s = socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP);
 	if (s == INVALID_SOCKET)
-		return false;
+		return NET_ROUTE_UNKNOWN;
 
 	error = connect(s, &to->sa, sizeof(to->v6)) == SOCKET_ERROR ? qerrno : 0;
 	closesocket(s);
-#ifdef _WIN32
-	return error == WSAENETUNREACH || error == WSAEHOSTUNREACH || error == WSAEADDRNOTAVAIL;
-#else
-	return error == ENETUNREACH || error == EHOSTUNREACH || error == EADDRNOTAVAIL;
-#endif
+	if (!error)
+		return NET_ROUTE_AVAILABLE;
+	return NET_IsRouteError(error) ? NET_ROUTE_MISSING : NET_ROUTE_UNKNOWN;
 }
 
 size_t NET_PollAdd(net_poll_t *poll, net_socket_t socket, short events)

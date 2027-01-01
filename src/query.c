@@ -4,7 +4,8 @@
 
 #include "qwfwd.h"
 
-#define QW_IPV6_ROUTE_INTERVAL 60
+#define QW_IPV6_ROUTE_RETRY 60
+#define QW_IPV6_ROUTE_MAX_RETRY (60 * 60)
 #define QW_IPV6_ROUTE_SERVER_SAMPLES 4
 #define QW_SERVER_PROBE_BATCHES_PER_SECOND 10
 #define QW_SERVER_PROBE_INTERVAL (1.0 / QW_SERVER_PROBE_BATCHES_PER_SECOND)
@@ -92,6 +93,10 @@ static double next_probe_batch;	// Earliest time to send another batch.
 static double startup_probe_until;	// End of the initial two-probe budget.
 static int probe_fraction;	// Remainder of the per-second rate divided over batches.
 static masters_t masters;
+static server_t *route_cursor;
+static qbool route_check_pending;
+static double next_route_check;
+static int route_retry;
 static net_socket_t query_socket6 = INVALID_SOCKET; // May be paused independently of the listener.
 
 typedef struct
@@ -245,6 +250,20 @@ static master_t	*QRY_Master_ByAddr(net_addr_t *addr)
 	return NULL;
 }
 
+static void QRY_ResetIPv6RouteCheck(void)
+{
+	route_check_pending = true;
+	next_route_check = 0;
+	route_retry = QW_IPV6_ROUTE_RETRY;
+}
+
+// The healthy path needs no periodic route checks. A failed IPv6 send
+// requests a new one, subject to the cooldown for partial route failures.
+void QRY_IPv6RouteError(void)
+{
+	route_check_pending = true;
+}
+
 static qbool QRY_AddMaster(const char *master, net_addr_t *addr)
 {
 	int i;
@@ -265,6 +284,8 @@ static qbool QRY_AddMaster(const char *master, net_addr_t *addr)
 
 		m->state = ms_used;
 		m->addr = *addr;
+		if (addr->sa.sa_family == AF_INET6)
+			QRY_ResetIPv6RouteCheck();
 
 		Sys_Printf("master server added: %s\n", master);
 		return true;
@@ -278,6 +299,8 @@ static void QRY_Cmd_Heartbeat_f(void)
 {
 	int i;
 
+	QRY_ResetIPv6RouteCheck();
+
 	for (i = 0; i < MAX_MASTER_ADDRESSES; i++)
 		masters.master[i].next_heartbeat = 0;
 }
@@ -287,6 +310,7 @@ static void QRY_MastersInit(void)
 {
 	memset(&masters, 0, sizeof(masters));
 	masters.init_time = time(NULL);
+	QRY_ResetIPv6RouteCheck();
 }
 
 static void QRY_UpdateMasters(void)
@@ -313,44 +337,78 @@ static void QRY_UpdateMasters(void)
 
 // Try the configured IPv6 masters and a bounded sample of discovered
 // servers. One usable route is enough to keep IPv6 queries running.
-static qbool QRY_HasIPv6Route(void)
+static net_route_t QRY_CheckIPv6Route(void)
 {
-	int samples = 0;
+	const net_addr_t *sample[QW_IPV6_ROUTE_SERVER_SAMPLES];
+	net_route_t fallback = NET_ROUTE_MISSING;
+	int samples = 0, remaining = sv_count[0] + sv_count[1];
 
 	for (int i = 0; i < MAX_MASTER_ADDRESSES; i++)
 	{
 		const master_t *m = &masters.master[i];
-		if (m->state == ms_used && m->addr.sa.sa_family == AF_INET6 && !NET_IPv6RouteMissing(&m->addr))
-			return true;
-	}
-
-	if (masters_query->integer && sv_count[1])
-	{
-		for (const server_t *sv = servers; sv && samples < QW_IPV6_ROUTE_SERVER_SAMPLES; sv = sv->next)
+		if (m->state == ms_used && m->addr.sa.sa_family == AF_INET6)
 		{
-			if (sv->addr.sa.sa_family != AF_INET6)
-				continue;
-			if (!NET_IPv6RouteMissing(&sv->addr))
-				return true;
-			samples++;
+			net_route_t result = NET_CheckIPv6Route(&m->addr);
+			if (result == NET_ROUTE_AVAILABLE)
+				return result;
+			if (result == NET_ROUTE_UNKNOWN)
+				fallback = result;
 		}
 	}
-	return false;
+
+	// Rotate between retries and count multiple ports on one host only once.
+	if (!masters_query->integer || !sv_count[1])
+		return fallback;
+
+	while (remaining-- && samples < QW_IPV6_ROUTE_SERVER_SAMPLES)
+	{
+		server_t *sv = route_cursor ? route_cursor : servers;
+		int i;
+
+		route_cursor = sv->next;
+		if (sv->addr.sa.sa_family != AF_INET6)
+			continue;
+		for (i = 0; i < samples; i++)
+			if (NET_CompareBaseAddress(sample[i], &sv->addr))
+				break;
+		if (i == samples)
+		{
+			net_route_t result = NET_CheckIPv6Route(&sv->addr);
+			if (result == NET_ROUTE_AVAILABLE)
+				return result;
+			if (result == NET_ROUTE_UNKNOWN)
+				fallback = result;
+			sample[samples++] = &sv->addr;
+		}
+	}
+	return fallback;
 }
 
-static void QRY_UpdateIPv6Route(void)
+static void QRY_UpdateIPv6Route(double now)
 {
-	static double next_check;
-	double now = Sys_DoubleTime();
+	net_route_t result;
 	qbool available;
 
-	if (net_socket6 == INVALID_SOCKET || now < next_check ||
+	if (!route_check_pending || now < next_route_check || net_socket6 == INVALID_SOCKET ||
 	    (!masters_query->integer && !masters_heartbeat->integer) ||
 	    (!master6_lookup.count && !(masters_query->integer && sv_count[1])))
 		return;
 
-	next_check = now + QW_IPV6_ROUTE_INTERVAL;
-	available = QRY_HasIPv6Route();
+	result = QRY_CheckIPv6Route();
+	if (result == NET_ROUTE_UNKNOWN)
+	{
+		next_route_check = now + QW_IPV6_ROUTE_RETRY;
+		return;
+	}
+
+	available = result == NET_ROUTE_AVAILABLE;
+	route_check_pending = !available;
+	if (available)
+		route_retry = QW_IPV6_ROUTE_RETRY;
+	next_route_check = now + route_retry;
+	if (!available)
+		route_retry = min(route_retry * 2, QW_IPV6_ROUTE_MAX_RETRY);
+
 	if (available == (query_socket6 != INVALID_SOCKET))
 		return;
 
@@ -643,6 +701,9 @@ static void QRY_SV_free(server_t *sv, qbool unlink)
 		}
 	}
 
+	if (route_cursor == sv)
+		route_cursor = sv->next;
+
 	if (probe_cursor == sv)
 		probe_cursor = sv->next;
 
@@ -730,12 +791,11 @@ int QRY_ProbeTimeoutUs(int max_usec)
 	return (int)remaining_usec + 1; // Round up to avoid waking early.
 }
 
-static void QRY_SV_ProbeServers(void)
+static void QRY_SV_ProbeServers(double now)
 {
 	int rate, budget;
 	int remaining = sv_count[0] + sv_count[1];
 	int probes = QRY_SV_AvailableCount();
-	double now = Sys_DoubleTime();
 
 	if (!masters_query->integer || !probes || now < next_probe_batch)
 		return;
@@ -1023,14 +1083,14 @@ static void QRY_Cmd_SvList_f(void)
 
 //==============================================
 
-void QRY_Frame(void)
+void QRY_Frame(double now)
 {
 	QRY_FL_Update();					// update server filters
 	QRY_UpdateMasters();			// update master servers
-	QRY_UpdateIPv6Route();
+	QRY_UpdateIPv6Route(now);
 	QRY_QueryMasters();				// request time to time server list from masters
 	QRY_HeartbeatMasters();			// send heartbeat to masters time to time
-	QRY_SV_ProbeServers();
+	QRY_SV_ProbeServers(now);
 }
 
 //==============================================
