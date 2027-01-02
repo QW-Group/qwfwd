@@ -37,7 +37,7 @@ peer_t	*FWD_peer_new(const net_addr_t *to, const net_addr_t *from, net_socket_t 
 	peer_t *p;
 	net_socket_t s = INVALID_SOCKET;
 	qbool new_peer = false;
-	qbool family_changed;
+	qbool family_changed, protocol_changed;
 	int family = to->sa.sa_family;
 
 	if (!SV_IsWhitelisted(to))
@@ -50,6 +50,7 @@ peer_t	*FWD_peer_new(const net_addr_t *to, const net_addr_t *from, net_socket_t 
 	// we probably already have such peer, reuse it then
 	p = FWD_peer_by_addr(from);
 	family_changed = p && p->to.sa.sa_family != family;
+	protocol_changed = p && p->proto != proto;
 
 	// next check for NEW peer only
 	if ( !p )
@@ -65,7 +66,7 @@ peer_t	*FWD_peer_new(const net_addr_t *to, const net_addr_t *from, net_socket_t 
 
 		p = Sys_malloc(sizeof(*p)); // alloc peer if needed
 	}
-	else if (family_changed || (p->proto == pr_q3 && proto == pr_q3 && p->ps == ps_challenge && p->qport != qport))
+	else if (family_changed || protocol_changed || (p->proto == pr_q3 && proto == pr_q3 && p->ps == ps_challenge && p->qport != qport))
 	{
 		net_addr_t local = {0};
 
@@ -73,9 +74,14 @@ peer_t	*FWD_peer_new(const net_addr_t *to, const net_addr_t *from, net_socket_t 
 		local.sa.sa_family = family;
 		if ((s = NET_UDP_OpenSocket(family, &local)) == INVALID_SOCKET)
 			return NULL;
+		PathProbe_Cancel(p);
 		closesocket(p->s);
 		p->connect = 0;
 	}
+
+	// Only an exact retry can keep sampling the same upstream connection.
+	if (p->probe && (!NET_CompareAddress(&p->to, to) || p->qport != qport))
+		PathProbe_Cancel(p);
 
 	if (s != INVALID_SOCKET)
 	{
@@ -86,7 +92,7 @@ peer_t	*FWD_peer_new(const net_addr_t *to, const net_addr_t *from, net_socket_t 
 	p->from		= *from;
 	p->to		= *to;
 	p->client_socket = client_socket;
-	p->ps		= (!new_peer && !family_changed && proto == pr_q3) ? p->ps : ps_challenge; // do not reset state for q3 in case of peer reusing
+	p->ps		= (!new_peer && !family_changed && !protocol_changed && proto == pr_q3) ? p->ps : ps_challenge; // do not reset state for q3 in case of peer reusing
 	p->qport	= qport;
 	p->proto	= proto;
 	strlcpy(p->userinfo, userinfo, sizeof(p->userinfo));
@@ -140,6 +146,7 @@ static void FWD_peer_free(peer_t *peer, qbool unlink)
 	}
 
 	// free all data related to peer
+	PathProbe_Cancel(peer);
 	if (peer->s != INVALID_SOCKET)
 		closesocket(peer->s);
 	Sys_free(peer);
@@ -179,7 +186,7 @@ static void FWD_check_timeout(void)
 			Sys_DPrintf("peer %s timed out\n", NET_AdrToString(&p->from, address, sizeof(address)));
 			p->ps = ps_drop;
 		}
-		else if (!p->connect_pending && p->ps == ps_challenge && cur_time - p->connect > 2)
+		else if (!p->connect_pending && !p->probe && p->ps == ps_challenge && cur_time - p->connect > 2)
 		{
 			p->connect = cur_time;
 			Netchan_OutOfBandPrint(p->s, &p->to, "getchallenge%s", p->proto == pr_qw ? "\n" : "");
@@ -363,8 +370,14 @@ static void FWD_network_update(void)
 	network_poll.count = 0;
 	ipv4 = NET_PollAdd(&network_poll, net_socket, NET_POLL_READ);
 	ipv6 = NET_PollAdd(&network_poll, net_socket6, NET_POLL_READ);
+	timeout_us = QRY_ProbeTimeoutUs(100000);
 	for (p = peers; p; p = p->next)
-		p->poll_index = NET_PollAdd(&network_poll, p->s, NET_POLL_READ);
+	{
+		if (p->probe)
+			timeout_us = PathProbe_Poll(p, &network_poll, timeout_us);
+		else
+			p->poll_index = NET_PollAdd(&network_poll, p->s, NET_POLL_READ);
+	}
 
 #if !defined(APP_DLL) && !defined(_WIN32)
 	if (isatty(STDIN) && isatty(STDOUT))
@@ -372,14 +385,12 @@ static void FWD_network_update(void)
 #endif
 
 	// Wake for input or the next probe batch, with a 100 ms housekeeping limit.
-	timeout_us = NET_TCP_Poll(&network_poll, QRY_ProbeTimeoutUs(100000));
+	timeout_us = NET_TCP_Poll(&network_poll, timeout_us);
 	ready = NET_PollWait(&network_poll, timeout_us);
 	if (ready < 0)
 		return;
 
 	Sys_ReadSTDIN(&ps, (NET_PollEvents(&network_poll, stdin_index) & NET_POLL_READ) != 0);
-	if (ready == 0)
-		return;
 
 	events = NET_PollEvents(&network_poll, ipv4) | NET_PollEvents(&network_poll, ipv6);
 	if (events & POLLNVAL)
@@ -392,6 +403,11 @@ static void FWD_network_update(void)
 	// now lets check peers sockets, perhaps we have input packets too
 	for (p = peers; p; p = p->next)
 	{
+		if (p->probe)
+		{
+			PathProbe_Service(p, &network_poll);
+			continue;
+		}
 		events = NET_PollEvents(&network_poll, p->poll_index);
 		if (events & POLLNVAL)
 			p->ps = ps_drop;
@@ -505,6 +521,8 @@ void FWD_Init(void)
 
 void FWD_Shutdown(void)
 {
+	while (peers)
+		FWD_peer_free(peers, true);
 	free(network_poll.fds);
 	network_poll = (net_poll_t){0};
 }
