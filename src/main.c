@@ -172,6 +172,8 @@ DWORD WINAPI FWD_proc(void *lpParameter)
 
 	while(!ps.wanttoexit)
 	{
+		double now;
+
 		if (reload)
 		{
 			Cmd_WhitelistPurge_f();
@@ -184,7 +186,9 @@ DWORD WINAPI FWD_proc(void *lpParameter)
 		Cbuf_Execute();			// Process console commands.
 		FWD_update_peers();		// Do basic proxy job.
 		NET_DNS_Frame();
-		QRY_Frame();			// Do query related job.
+		now = Sys_DoubleTime();
+		NET_FlushSendErrors(now);
+		QRY_Frame(now);			// Do query related job.
 		SV_CleanBansIPList();	// Periodically check is it time to remove some bans.
 	}
 

@@ -15,6 +15,7 @@ static LPFN_WSARECVMSG net_wsarecvmsg;
 #endif
 
 static qbool net_ipv6_pktinfo;
+static qbool net_ipv6_auto;
 
 cvar_t				*net_ip;
 cvar_t				*net_port;
@@ -230,6 +231,97 @@ static int NET_SendIPv6Packet(net_socket_t s, int length, const void *data, cons
 #endif
 }
 
+// Group failures across destinations so a whole unreachable server list
+// produces one diagnostic per address family and error code.
+#define NET_SEND_ERROR_INTERVAL 60
+#define NET_SEND_ERROR_SLOTS 16
+
+typedef struct
+{
+	int family;
+	int error;
+	unsigned int suppressed;
+} net_send_error_t;
+
+static net_send_error_t send_errors[NET_SEND_ERROR_SLOTS];
+static int send_error_count;
+static unsigned int send_error_overflow;
+static double send_error_deadline;
+
+void NET_FlushSendErrors(double now)
+{
+	if (!send_error_count || now < send_error_deadline)
+		return;
+
+	for (int i = 0; i < send_error_count; i++)
+	{
+		const net_send_error_t *entry = &send_errors[i];
+		if (entry->suppressed)
+			Sys_Printf("NET_SendPacket: suppressed %u IPv%d UDP send failures (%d) in %d seconds\n",
+			           entry->suppressed, entry->family == AF_INET6 ? 6 : 4, entry->error, NET_SEND_ERROR_INTERVAL);
+	}
+	if (send_error_overflow)
+		Sys_Printf("NET_SendPacket: suppressed %u other UDP send failures in %d seconds\n",
+		           send_error_overflow, NET_SEND_ERROR_INTERVAL);
+	send_error_overflow = 0;
+	send_error_count = 0;
+}
+
+static void NET_LogSendError(const net_addr_t *to, int error)
+{
+	char address[NET_ADDRSTRLEN];
+	double now;
+#ifdef _WIN32
+	char message[256];
+#else
+	const char *message;
+#endif
+
+	if (error == EWOULDBLOCK || error == ECONNREFUSED)
+		return;
+
+	now = Sys_DoubleTime();
+	NET_FlushSendErrors(now);
+	for (int i = 0; i < send_error_count; i++)
+	{
+		net_send_error_t *entry = &send_errors[i];
+		if (entry->family == to->sa.sa_family && entry->error == error)
+		{
+			entry->suppressed++;
+			return;
+		}
+	}
+
+	if (!send_error_count)
+		send_error_deadline = now + NET_SEND_ERROR_INTERVAL;
+	if (send_error_count == NET_SEND_ERROR_SLOTS)
+	{
+		send_error_overflow++;
+		return;
+	}
+	send_errors[send_error_count++] = (net_send_error_t){to->sa.sa_family, error, 0};
+
+#ifdef _WIN32
+	if (!FormatMessageA(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, NULL,
+	                    error, MAKELANGID(LANG_ENGLISH, SUBLANG_ENGLISH_US), message, sizeof(message), NULL))
+		strlcpy(message, "Winsock error", sizeof(message));
+	message[strcspn(message, "\r\n")] = 0;
+#else
+	message = strerror(error);
+#endif
+	Sys_Printf("NET_SendPacket: UDP send to %s failed (%d): %s\n",
+	           NET_AdrToString(to, address, sizeof(address)), error, message);
+}
+
+static qbool NET_IsRouteError(int error)
+{
+#ifdef _WIN32
+	return error == WSAENETUNREACH || error == WSAEHOSTUNREACH || error == WSAEADDRNOTAVAIL;
+#else
+	return error == ENETUNREACH || error == EHOSTUNREACH || error == EADDRNOTAVAIL;
+#endif
+}
+
 void NET_SendPacket(net_socket_t s, int length, const void *data, const net_addr_t *to)
 {
 	socklen_t addrlen = to->sa.sa_family == AF_INET6 ? sizeof(to->v6) : sizeof(to->v4);
@@ -242,13 +334,10 @@ void NET_SendPacket(net_socket_t s, int length, const void *data, const net_addr
 
 	if (result == SOCKET_ERROR)
 	{
-		if (qerrno == EWOULDBLOCK)
-			return;
-
-		if (qerrno == ECONNREFUSED)
-			return;
-
-		Sys_Printf ("NET_SendPacket: UDP send failed: (%i): %s\n", qerrno, strerror (qerrno));
+		int error = qerrno;
+		if (net_ipv6_auto && s == net_socket6 && NET_IsRouteError(error))
+			QRY_IPv6RouteError();
+		NET_LogSendError(to, error);
 	}
 }
 
@@ -297,6 +386,27 @@ net_socket_t NET_UDP_OpenSocket(int family, const net_addr_t *local)
 	}
 
 	return s;
+}
+
+// UDP connect asks the kernel to select a route and source address without
+// sending a packet. Only definite routing failures should suspend queries.
+net_route_t NET_CheckIPv6Route(const net_addr_t *to)
+{
+	net_socket_t s;
+	int error;
+
+	if (!net_ipv6_auto)
+		return NET_ROUTE_AVAILABLE;
+
+	s = socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP);
+	if (s == INVALID_SOCKET)
+		return NET_ROUTE_UNKNOWN;
+
+	error = connect(s, &to->sa, sizeof(to->v6)) == SOCKET_ERROR ? qerrno : 0;
+	closesocket(s);
+	if (!error)
+		return NET_ROUTE_AVAILABLE;
+	return NET_IsRouteError(error) ? NET_ROUTE_MISSING : NET_ROUTE_UNKNOWN;
 }
 
 size_t NET_PollAdd(net_poll_t *poll, net_socket_t socket, short events)
@@ -587,7 +697,8 @@ void NET_Init (void)
 	net_addr_t local;
 	unsigned short listen_port;
 	const char *ip6 = Cvar_Get("net_ip6", "auto", CVAR_NOSET)->string;
-	const qbool auto_ipv6 = !strcmp(ip6, "auto");
+
+	net_ipv6_auto = !strcmp(ip6, "auto");
 
 	snprintf(port, sizeof(port), "%d", 	ps.params.port ? ps.params.port : QWFWD_DEFAULT_PORT);
 
@@ -610,7 +721,7 @@ void NET_Init (void)
 	if (net_socket == INVALID_SOCKET)
 		Sys_Error("NET_Init: failed to initialize IPv4 socket");
 
-	if (auto_ipv6)
+	if (net_ipv6_auto)
 		ip6 = local.v4.sin_addr.s_addr == htonl(INADDR_ANY) ? "::" : "";
 	if (*ip6)
 	{
@@ -618,7 +729,7 @@ void NET_Init (void)
 
 		if (error)
 		{
-			if (!auto_ipv6)
+			if (!net_ipv6_auto)
 				Sys_Error("NET_Init: %s [%s]", error, ip6);
 			Sys_Printf("qwfwd: IPv6 auto unavailable (%s), continuing with IPv4\n", error);
 		}
